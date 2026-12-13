@@ -5,14 +5,19 @@
 extern crate alloc;
 
 mod allocator;
+mod audio;
 mod disk;
 mod doom;
 mod font_data;
 mod fs;
 mod gfx;
 mod interrupts;
+mod mem;
+mod net;
+mod pci;
 mod rtc;
 mod serial;
+mod vmmouse;
 
 use alloc::format;
 use alloc::string::String;
@@ -28,12 +33,14 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     // O Doom (C) usa bem mais pilha que o resto do kernel.
     config.kernel_stack_size = 1024 * 1024;
+    // Toda a memória física mapeada: os drivers precisam dela para DMA.
+    config.mappings.physical_memory = Some(bootloader_api::config::Mapping::Dynamic);
     config
 };
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 // ---------------------------------------------------------------------------
 // Tema
@@ -99,7 +106,7 @@ impl App {
             App::Terminal => (720, 440),
             App::Files => (680, 420),
             App::Notes => (600, 420),
-            App::About => (460, 430),
+            App::About => (480, 482),
             App::Setup => (540, 380),
             // 640x480 de jogo (4:3) + borda e barra de título
             App::Doom => (642, TITLE_H + 481),
@@ -883,6 +890,8 @@ impl Os {
             ("Data", format!("{:02}/{:02}/{} {:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute)),
             ("Teclado", String::from(if interrupts::layout_is_abnt2() { "ABNT2 (Brasil)" } else { "US" })),
             ("Disco", String::from("NMONFS1 em ATA primary slave")),
+            ("Rede", net::summary()),
+            ("Som", audio::summary()),
         ];
         let box_r = Rect::new(c.x + 24, c.y + 164, c.w - 48, rows.len() as i32 * 26 + 16);
         cv.round_rect(box_r, 8, PANEL);
@@ -1068,9 +1077,85 @@ impl Os {
                 self.log(String::from("Arquivos: ls  cat <arq>  touch <arq>  write <arq> <texto>  rm <arq>"), TEXT);
                 self.log(String::from("Disco:    save  load  install  diskread <lba>  hexdump <lba> [off]  diskwrite <lba> <txt>"), TEXT);
                 self.log(String::from("Sistema:  abrir <app>  data  teclado [abnt2|us]  info  echo  clear  reboot  desligar"), TEXT);
+                self.log(String::from("Hardware: lspci  net  dhcp  ping [ip]  som  beep [hz] [ms]  som parar"), TEXT);
                 self.log(String::from("Apps:     terminal  arquivos  notas  doom  sobre  instalar"), MUTED);
             }
             "clear" | "limpar" => return ShellAction::Clear,
+            "lspci" => {
+                if rest.trim() == "-r" {
+                    pci::scan();
+                }
+                let devs = pci::devices();
+                self.log(format!("{} dispositivo(s) PCI:", devs.len()), T_INFO);
+                for d in devs {
+                    let vendor = pci::vendor_name(d.vendor);
+                    let line = format!(
+                        "{}  {:04x}:{:04x}  {}{}{}",
+                        d.location(),
+                        d.vendor,
+                        d.device,
+                        pci::class_name(d.class, d.subclass),
+                        if vendor.is_empty() { "" } else { " - " },
+                        vendor
+                    );
+                    self.log(line, TEXT);
+                }
+            }
+            "net" | "rede" | "ifconfig" => {
+                for l in net::status() {
+                    self.log(l, TEXT);
+                }
+            }
+            "dhcp" => {
+                if net::dhcp_restart() {
+                    self.log(String::from("DHCP reiniciado; veja o resultado com 'net' em alguns segundos."), T_INFO);
+                } else {
+                    self.log(String::from("Nenhuma placa de rede."), T_ERR);
+                }
+            }
+            "ping" => {
+                let target = if rest.trim().is_empty() { net::gateway() } else { net::parse_ip(rest.trim()) };
+                match target {
+                    None if !net::has_device() => self.log(String::from("ping: nenhuma placa de rede com driver (veja 'lspci')"), T_ERR),
+                    None => self.log(String::from("uso: ping <a.b.c.d> (sem argumento: o gateway, depois do DHCP)"), T_ERR),
+                    Some(ip) => {
+                        for seq in 1..=3u16 {
+                            match net::ping(ip, seq) {
+                                Ok(ms) => self.log(format!("resposta de {}: seq={} tempo={} ms", net::fmt_ip(&ip), seq, ms), T_OK),
+                                Err(e) => self.log(format!("{}: {}", net::fmt_ip(&ip), e), T_ERR),
+                            }
+                        }
+                    }
+                }
+            }
+            "som" | "audio" | "beep" => {
+                let mut args = rest.split_whitespace();
+                let first = args.next();
+                if lname != "beep" && first == Some("parar") {
+                    audio::stop();
+                    self.log(String::from("som parado"), MUTED);
+                } else if lname != "beep" && first == Some("info") {
+                    for l in audio::status() {
+                        self.log(l, TEXT);
+                    }
+                } else {
+                    let pcm = if lname == "beep" {
+                        let hz = first.and_then(|v| v.parse().ok()).unwrap_or(880);
+                        let ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(300);
+                        audio::tone(hz, ms)
+                    } else {
+                        audio::chime()
+                    };
+                    if !audio::has_device() {
+                        self.log(String::from("som: nenhuma placa de som com driver (veja 'lspci')"), T_ERR);
+                        return ShellAction::None;
+                    }
+                    match audio::play(&pcm) {
+                        Ok(ms) => self.log(format!("tocando ({} ms) em {}", ms, audio::summary()), T_OK),
+                        Err(e) => self.log(format!("som: {}", e), T_ERR),
+                    }
+                }
+            }
             "info" => self.log(format!("NemonOS {} - x86_64, {}x{}, NMONFS1", VERSION, self.w, self.h), T_INFO),
             "echo" => self.log(String::from(rest), TEXT),
             "reboot" | "reiniciar" => interrupts::reboot(),
@@ -1412,7 +1497,8 @@ impl Os {
                 // autocompletar o nome do comando
                 const CMDS: &[&str] = &[
                     "help", "clear", "info", "echo", "reboot", "desligar", "data", "teclado", "abrir", "ls", "touch", "write",
-                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup",
+                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup", "lspci", "net", "dhcp",
+                    "ping", "som", "beep",
                 ];
                 let cur = self.term_line.trim_start();
                 if !cur.is_empty() && !cur.contains(' ') {
@@ -1568,7 +1654,29 @@ impl Os {
     }
 
     /// Trata um pacote do mouse. Devolve (redesenhar_tudo, só_moveu_o_cursor).
-    fn on_mouse(&mut self, dx: i16, dy: i16, buttons: u8) -> (bool, bool) {
+    fn on_mouse(&mut self, dx: i16, dy: i16, buttons: u8, wheel: i8) -> (bool, bool) {
+        let mut wheel_redraw = false;
+        if wheel != 0 {
+            if let Some(i) = self.window_at(self.mouse_x, self.mouse_y) {
+                let w = wheel as i32 * 3;
+                match self.wins[i].app {
+                    App::Terminal => {
+                        self.scroll = (self.scroll as i32 - w).clamp(0, self.term_max_scroll.get() as i32) as usize;
+                        wheel_redraw = true;
+                    }
+                    App::Notes => {
+                        self.note_scroll = (self.note_scroll as i32 - w).clamp(0, self.note_max_scroll.get() as i32) as usize;
+                        wheel_redraw = true;
+                    }
+                    App::Files => {
+                        let count = fs::list().len();
+                        self.file_sel = (self.file_sel as i32 + wheel as i32).clamp(0, count.saturating_sub(1) as i32) as usize;
+                        wheel_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let ox = self.mouse_x;
         let oy = self.mouse_y;
         self.mouse_x = (self.mouse_x + dx as i32).clamp(0, self.w - 1);
@@ -1610,8 +1718,25 @@ impl Os {
                 }
             }
         }
-        (redraw, moved)
+        (redraw || wheel_redraw, moved)
     }
+
+    /// Mouse absoluto (vmmouse): 0..65535 nos dois eixos.
+    fn on_mouse_abs(&mut self, x: u16, y: u16, buttons: u8, wheel: i8) -> (bool, bool) {
+        let nx = (x as i64 * (self.w as i64 - 1) / 0xFFFF) as i32;
+        let ny = (y as i64 * (self.h as i64 - 1) / 0xFFFF) as i32;
+        let dx = (nx - self.mouse_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let dy = (ny - self.mouse_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.on_mouse(dx, dy, buttons, wheel)
+    }
+}
+
+/// Aceleração do mouse relativo (PS/2): movimentos lentos ficam precisos e os rápidos
+/// atravessam a tela sem precisar arrastar o mouse várias vezes.
+fn accel(d: i16) -> i16 {
+    let a = d.unsigned_abs() as i32;
+    let v = if a <= 2 { a } else if a <= 6 { a * 3 / 2 } else if a <= 15 { a * 2 } else { a * 5 / 2 };
+    (v.min(2000) as i16) * d.signum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1641,6 +1766,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut cv = Canvas::new(info.width, info.height);
 
     interrupts::init();
+
+    // Drivers: memória para DMA, varredura PCI e as placas encontradas.
+    match boot_info.physical_memory_offset.into_option() {
+        Some(off) => mem::init(off, &boot_info.memory_regions),
+        None => serial_println!("[mem] bootloader sem mapeamento da memória física: drivers PCI desligados"),
+    }
+    let n = pci::scan();
+    serial_println!("[pci] {} dispositivo(s)", n);
+    let devs = pci::devices();
+    net::init(&devs);
+    audio::init(&devs);
+    if vmmouse::init() {
+        serial_println!("[mouse] vmmouse (absoluto) ativo");
+    }
     // Se houver um NMONFS1 no disco, carrega os arquivos salvos.
     match fs::load_from_disk() {
         Ok(n) => serial_println!("[fs] {} arquivo(s) carregados", n),
@@ -1662,12 +1801,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let mut redraw = false;
         let mut cursor_moved = false;
         let mut got_event = false;
+        vmmouse::poll();
+        net::poll();
+        audio::poll();
         while let Some(ev) = interrupts::pop_event() {
             got_event = true;
             match ev {
                 Event::Key(k) => redraw |= os.on_key(k),
-                Event::Mouse { dx, dy, buttons } => {
-                    let (r, m) = os.on_mouse(dx, dy, buttons);
+                Event::Mouse { dx, dy, buttons, wheel } => {
+                    let (r, m) = os.on_mouse(accel(dx), accel(dy), buttons, wheel);
+                    redraw |= r;
+                    cursor_moved |= m;
+                }
+                Event::MouseAbs { x, y, buttons, wheel } => {
+                    let (r, m) = os.on_mouse_abs(x, y, buttons, wheel);
                     redraw |= r;
                     cursor_moved |= m;
                 }
