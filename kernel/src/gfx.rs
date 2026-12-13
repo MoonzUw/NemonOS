@@ -366,6 +366,31 @@ impl Canvas {
     }
 
     /// Copia só uma região (usado para apagar o cursor do mouse sem redesenhar tudo).
+    /// Copia `src` (sw x sh pixels 0x00RRGGBB) esticando para `dst` (vizinho mais próximo).
+    pub fn blit_scaled(&mut self, dst: Rect, src: &[Color], sw: usize, sh: usize) {
+        if dst.w <= 0 || dst.h <= 0 || sw == 0 || sh == 0 || src.len() < sw * sh {
+            return;
+        }
+        let vis = dst.intersect(&self.clip).intersect(&Rect::new(0, 0, self.w, self.h));
+        if vis.w <= 0 || vis.h <= 0 {
+            return;
+        }
+        // mapa de colunas calculado uma vez
+        let mut xmap: Vec<usize> = Vec::with_capacity(vis.w as usize);
+        for x in vis.x..vis.x + vis.w {
+            xmap.push(((x - dst.x) as usize * sw / dst.w as usize).min(sw - 1));
+        }
+        for y in vis.y..vis.y + vis.h {
+            let sy = ((y - dst.y) as usize * sh / dst.h as usize).min(sh - 1);
+            let row = &src[sy * sw..sy * sw + sw];
+            let base = (y * self.w + vis.x) as usize;
+            let out = &mut self.px[base..base + vis.w as usize];
+            for (o, &sx) in out.iter_mut().zip(xmap.iter()) {
+                *o = row[sx] & 0x00ff_ffff;
+            }
+        }
+    }
+
     pub fn present_rect(&self, fb: &mut [u8], info: &FrameBufferInfo, r: Rect) {
         let r = r.intersect(&Rect::new(0, 0, self.w.min(info.width as i32), self.h.min(info.height as i32)));
         let bpp = info.bytes_per_pixel;

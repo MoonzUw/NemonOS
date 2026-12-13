@@ -8,7 +8,7 @@ pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 
 /// Frequência programada no PIT (IRQ0).
-pub const TICK_HZ: u64 = 100;
+pub const TICK_HZ: u64 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyEvent {
@@ -100,6 +100,69 @@ impl EventQueue {
 }
 
 static QUEUE: Mutex<EventQueue> = Mutex::new(EventQueue::new());
+
+// ---- Modo bruto de teclado (jogos) -------------------------------------------
+// Com o modo ligado, o teclado entrega scancodes com "apertou/soltou" em vez de
+// caracteres. O Doom precisa saber quando uma tecla é solta (para parar de andar).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RawKey {
+    /// Scancode set 1 (sem o bit 7).
+    pub code: u8,
+    /// Veio com o prefixo E0 (setas, Ctrl direito, ...).
+    pub ext: bool,
+    pub pressed: bool,
+}
+
+const RAW_CAP: usize = 64;
+
+struct RawQueue {
+    buf: [RawKey; RAW_CAP],
+    head: usize,
+    len: usize,
+}
+
+static RAW_MODE: AtomicBool = AtomicBool::new(false);
+static RAW_QUEUE: Mutex<RawQueue> = Mutex::new(RawQueue {
+    buf: [RawKey { code: 0, ext: false, pressed: false }; RAW_CAP],
+    head: 0,
+    len: 0,
+});
+
+/// Liga/desliga o modo bruto. Ao mudar de modo a fila bruta é esvaziada.
+pub fn set_raw_keys(on: bool) {
+    if RAW_MODE.swap(on, Ordering::Relaxed) != on {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut q = RAW_QUEUE.lock();
+            q.head = 0;
+            q.len = 0;
+        });
+        DEAD_KEY.store(0, Ordering::Relaxed);
+    }
+}
+
+pub fn pop_raw_key() -> Option<RawKey> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut q = RAW_QUEUE.lock();
+        if q.len == 0 {
+            return None;
+        }
+        let k = q.buf[q.head];
+        q.head = (q.head + 1) % RAW_CAP;
+        q.len -= 1;
+        Some(k)
+    })
+}
+
+fn push_raw(k: RawKey) {
+    let mut q = RAW_QUEUE.lock();
+    if q.len == RAW_CAP {
+        return;
+    }
+    let idx = (q.head + q.len) % RAW_CAP;
+    q.buf[idx] = k;
+    q.len += 1;
+}
 
 pub static PICS: Mutex<ChainedPics> = Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
 
@@ -350,7 +413,14 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
 }
 
 extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
-    crate::serial_println!("[EXC] PAGE FAULT err={:?}\n{:#?}", error_code, stack_frame);
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
+    crate::serial_println!("[EXC] PAGE FAULT err={:?} cr2={:#x} rip={:#x}", error_code, cr2, stack_frame.instruction_pointer.as_u64());
+    // Valores da pilha: ajudam a achar quem chamou (endereços de retorno).
+    let sp = stack_frame.stack_pointer.as_u64() as *const u64;
+    for i in 0..48 {
+        let v = unsafe { core::ptr::read_volatile(sp.add(i)) };
+        crate::serial_println!("  [rsp+{:#x}] = {:#x}", i * 8, v);
+    }
     loop {
         x86_64::instructions::hlt();
     }
@@ -510,6 +580,37 @@ fn handle_scancode(sc: u8) {
     let is_e0 = EXTENDED_E0.swap(false, Ordering::Relaxed);
     let released = (sc & 0x80) != 0;
     let code = sc & 0x7F;
+
+    if RAW_MODE.load(Ordering::Relaxed) {
+        // Os modificadores continuam sendo acompanhados para não ficarem "presos"
+        // quando o modo bruto for desligado.
+        match (is_e0, code) {
+            (false, 0x2A) | (false, 0x36) => SHIFT.store(!released, Ordering::Relaxed),
+            (_, 0x1D) => CTRL.store(!released, Ordering::Relaxed),
+            (false, 0x38) => ALT.store(!released, Ordering::Relaxed),
+            (true, 0x38) => ALTGR.store(!released, Ordering::Relaxed),
+            _ => {}
+        }
+        if is_e0 && (code == 0x2A || code == 0x36) {
+            return; // "fake shift" do Print Screen/Insert etc.
+        }
+        // Atalhos do sistema que continuam valendo dentro do jogo:
+        // Alt+F4 fecha a janela, Alt+Tab troca de janela, tecla Windows abre o menu.
+        if !released && !is_e0 && code == 0x3E && ALT.load(Ordering::Relaxed) {
+            push_key(KeyEvent::CloseWindow);
+            return;
+        }
+        if !released && !is_e0 && code == 0x0F && ALT.load(Ordering::Relaxed) {
+            push_key(KeyEvent::SwitchWindow);
+            return;
+        }
+        if !released && is_e0 && (code == 0x5B || code == 0x5C) {
+            push_key(KeyEvent::Menu);
+            return;
+        }
+        push_raw(RawKey { code, ext: is_e0, pressed: !released });
+        return;
+    }
 
     // Shift esquerdo/direito. Com E0 são "fake shifts" e são ignorados.
     if !is_e0 && (code == 0x2A || code == 0x36) {
