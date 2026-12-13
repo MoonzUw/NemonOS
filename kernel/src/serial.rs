@@ -50,50 +50,48 @@ impl SerialPort {
 
     pub fn send_str(&mut self, s: &str) {
         for b in s.bytes() {
+            // Terminais seriais esperam CR+LF; antes era enviado LF duas vezes.
             if b == b'\n' {
-self.send_byte(b'\n');
-}
-self.send_byte(b);
-}
-}
+                self.send_byte(b'\r');
+            }
+            self.send_byte(b);
+        }
+    }
 }
 
 impl fmt::Write for SerialPort {
-fn write_str(&mut self, s: &str) -> fmt::Result {
-self.send_str(s);
-Ok(())
-}
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.send_str(s);
+        Ok(())
+    }
 }
 
 pub static COM1: Mutex<SerialPort> = Mutex::new(SerialPort::new(0x3F8));
 
 pub fn init() {
-x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-COM1.lock().init();
-});
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        COM1.lock().init();
+    });
 }
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-use core::fmt::Write;
-x86_64::instructions::interrupts::without_interrupts(|| {
-let _ = COM1.lock().write_fmt(args);
-});
+    use core::fmt::Write;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _ = COM1.lock().write_fmt(args);
+    });
 }
 
 #[macro_export]
 macro_rules! serial_print {
-($($arg:tt)*) => {
-$crate::serial::_print(format_args!($($arg)*));
-};
+    ($($arg:tt)*) => {
+        $crate::serial::_print(format_args!($($arg)*))
+    };
 }
 
 #[macro_export]
 macro_rules! serial_println {
-() => ($crate::serial_print!("
-"));
-($fmt:expr) => ($crate::serial_print!(concat!($fmt, "
-")));
-($fmt:expr, $($arg:tt)*) => ($crate::serial_print!(concat!($fmt, "
-"), $($arg)*));
+    () => ($crate::serial_print!("\n"));
+    ($fmt:expr) => ($crate::serial_print!(concat!($fmt, "\n")));
+    ($fmt:expr, $($arg:tt)*) => ($crate::serial_print!(concat!($fmt, "\n"), $($arg)*));
 }

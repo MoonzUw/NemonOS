@@ -10,6 +10,7 @@ mod fs;
 mod interrupts;
 mod serial;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use bootloader_api::BootInfo;
@@ -21,26 +22,6 @@ use interrupts::KeyEvent;
 pub static BOOTLOADER_CONFIG: BootloaderConfig = BootloaderConfig::new_default();
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
-
-const COMMANDS: &[&str] = &[
-    "help",
-    "clear",
-    "info",
-    "echo",
-    "reboot",
-    "ls",
-    "touch",
-    "write",
-    "cat",
-    "rm",
-    "diskread",
-    "setup",
-    "install",
-    "hexdump",
-    "diskwrite",
-    "save",
-    "load",
-];
 
 fn put_pixel(buf: &mut [u8], info: FrameBufferInfo, x: usize, y: usize, rgb: [u8; 3]) {
     if x >= info.width || y >= info.height {
@@ -126,30 +107,50 @@ b'[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
 b']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
 b'(' => [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00],
 b')' => [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00],
-_ => [0x7E, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x7E, 0x00],
+b'<' => [0x08, 0x10, 0x20, 0x40, 0x20, 0x10, 0x08, 0x00],
+b';' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x30, 0x00],
+b'\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
+b'"' => [0x66, 0x66, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00],
+b'*' => [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00],
+b'\\' => [0x00, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x00, 0x00],
+b'|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+b'#' => [0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00],
+b'%' => [0x62, 0x66, 0x0C, 0x18, 0x30, 0x66, 0x46, 0x00],
+b'&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
+b'@' => [0x3C, 0x66, 0x6E, 0x6E, 0x60, 0x62, 0x3C, 0x00],
+b'$' => [0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00],
+b'^' => [0x18, 0x3C, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00],
+b'~' => [0x00, 0x00, 0x32, 0x4C, 0x00, 0x00, 0x00, 0x00],
+b'`' => [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00],
+// Caractere desconhecido: caixa vazia (antes parecia a letra "B").
+_ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
 }
 }
 
 fn draw_char_scaled(buf: &mut [u8], info: FrameBufferInfo, ch: u8, x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
-let glyph = glyph_8x8(ch);
-for row in 0..8 {
-let bits = glyph[row];
-for col in 0..8 {
-if (bits & (0x80 >> col)) != 0 {
-for dy in 0..scale {
-for dx in 0..scale {
-put_pixel(buf, info, x0 + col * scale + dx, y0 + row * scale + dy, fg);
+    let glyph = glyph_8x8(ch);
+    for row in 0..8 {
+        let bits = glyph[row];
+        for col in 0..8 {
+            if (bits & (0x80 >> col)) != 0 {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        put_pixel(buf, info, x0 + col * scale + dx, y0 + row * scale + dy, fg);
+                    }
+                }
+            }
+        }
+    }
 }
-}
-}
-}
-}
+
+fn draw_bytes_scaled(buf: &mut [u8], info: FrameBufferInfo, text: &[u8], x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
+    for (idx, &ch) in text.iter().enumerate() {
+        draw_char_scaled(buf, info, ch, x0 + idx * 8 * scale, y0, scale, fg);
+    }
 }
 
 fn draw_text_scaled(buf: &mut [u8], info: FrameBufferInfo, text: &str, x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
-for (idx, ch) in text.bytes().enumerate() {
-draw_char_scaled(buf, info, ch, x0 + idx * 8 * scale, y0, scale, fg);
-}
+    draw_bytes_scaled(buf, info, text.as_bytes(), x0, y0, scale, fg);
 }
 
 fn draw_nemonos_wallpaper(buf: &mut [u8], info: FrameBufferInfo) {
@@ -253,89 +254,187 @@ fn draw_nemonos_wallpaper(buf: &mut [u8], info: FrameBufferInfo) {
     }
 }
 
-fn draw_header(buf: &mut [u8], info: FrameBufferInfo, _margin_x: usize, _title_y: usize, _title_scale: usize) {
-    draw_nemonos_wallpaper(buf, info);
+// ---------------------------------------------------------------------------
+// Shell
+// ---------------------------------------------------------------------------
 
-}
+const COL_TEXT: [u8; 3] = [0xf8, 0xf9, 0xfa];
+const COL_OK: [u8; 3] = [0x34, 0xa8, 0x53];
+const COL_ERR: [u8; 3] = [0xea, 0x43, 0x35];
+const COL_WARN: [u8; 3] = [0xfb, 0xbc, 0x05];
+const COL_INFO: [u8; 3] = [0x4c, 0x8b, 0xf5];
 
-fn render_prompt_line(buf: &mut [u8], info: FrameBufferInfo, margin_x: usize, y: usize, scale: usize, input: &str) {
-let step = 8 * scale;
-
-
-
-}
+/// Limites para o heap de 256 KiB não esgotar com o uso do shell.
+const MAX_LOGS: usize = 200;
+const MAX_HISTORY: usize = 32;
+const MAX_LINE: usize = 96;
 
 struct LogEntry {
-text: String,
-color: [u8; 3],
+    text: String,
+    color: [u8; 3],
 }
 
-fn render_scrollback(
-buf: &mut [u8],
-info: FrameBufferInfo,
-margin_x: usize,
-top_y: usize,
-out_scale: usize,
-logs: &[LogEntry],
-scroll_offset: usize,
-) {
-let line_h = 8 * out_scale + 8;
-let avail_h = info.height.saturating_sub(top_y + 64);
-let visible_lines = (avail_h / line_h).max(1);
-
-
-
-let total = logs.len();
-let max_offset = total.saturating_sub(visible_lines);
-let eff_offset = scroll_offset.min(max_offset);
-let end_idx = total.saturating_sub(eff_offset);
-let start_idx = end_idx.saturating_sub(visible_lines);
-
-for (row_idx, entry) in logs[start_idx..end_idx].iter().enumerate() {
-let y = top_y + row_idx * line_h;
-
+fn push_log(logs: &mut Vec<LogEntry>, text: String, color: [u8; 3]) {
+    logs.push(LogEntry { text, color });
+    if logs.len() > MAX_LOGS {
+        let excess = logs.len() - MAX_LOGS;
+        logs.drain(..excess);
+    }
 }
+
+fn report(logs: &mut Vec<LogEntry>, res: Result<(), &'static str>, ok_msg: &str, ok_color: [u8; 3]) {
+    match res {
+        Ok(()) => push_log(logs, String::from(ok_msg), ok_color),
+        Err(e) => push_log(logs, String::from(e), COL_ERR),
+    }
 }
 
 fn split_first_arg(rest: &str) -> (&str, &str) {
-let trimmed = rest.trim_start();
-match trimmed.find(' ') {
-Some(idx) => (&trimmed[..idx], trimmed[idx + 1..].trim_start()),
-None => (trimmed, ""),
-}
+    let trimmed = rest.trim_start();
+    match trimmed.find(' ') {
+        Some(idx) => (&trimmed[..idx], trimmed[idx + 1..].trim_start()),
+        None => (trimmed, ""),
+    }
 }
 
 fn parse_u32_dec(s: &str) -> Option<u32> {
-let t = s.trim();
-if t.is_empty() {
-return None;
-}
-let mut acc: u32 = 0;
-for b in t.bytes() {
-if !b.is_ascii_digit() {
-return None;
-}
-acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-}
-Some(acc)
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for b in t.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(acc)
 }
 
+#[allow(dead_code)]
+const COMMANDS: &[&str] = &[
+    "help", "clear", "info", "echo", "reboot", "ls", "touch", "write", "cat", "rm", "diskread", "setup",
+    "install", "hexdump", "diskwrite", "save", "load", "menu", "icons",
+];
+
+#[allow(dead_code)]
 fn autocomplete_command(current: &str) -> Option<&'static str> {
-let trimmed = current.trim_start();
-if trimmed.is_empty() || trimmed.contains(' ') {
-return None;
-}
-for &cmd in COMMANDS {
-if cmd.starts_with(trimmed) {
-return Some(cmd);
-}
-}
-None
+    let trimmed = current.trim_start();
+    if trimmed.is_empty() || trimmed.contains(' ') {
+        return None;
+    }
+    COMMANDS.iter().copied().find(|cmd| cmd.starts_with(trimmed))
 }
 
+enum ShellAction {
+    None,
+    ClearLogs,
+    OpenSetup,
+    ToggleMenu,
+    GoDesktop,
+}
+
+/// Instalação compartilhada entre o assistente (SETUP) e o comando `install`.
+fn install_system() -> Result<usize, &'static str> {
+    fs::write("version", "0.2.0-x86_64")?;
+    fs::write("motd", "INSTALLED NEMONOS READY")?;
+    disk::write_sector_ascii(63, "NEMONOS_INSTALLED_V1")?;
+    fs::save_to_disk()
+}
+
+fn run_command(cmd: &str, logs: &mut Vec<LogEntry>) -> ShellAction {
+    let (name, rest) = split_first_arg(cmd);
+    let lname = name.to_ascii_lowercase();
+    match lname.as_str() {
+        "help" => push_log(
+            logs,
+            String::from("HELP CLEAR INFO ECHO REBOOT LS TOUCH WRITE CAT RM DISKREAD HEXDUMP DISKWRITE SAVE LOAD INSTALL SETUP MENU ICONS"),
+            COL_TEXT,
+        ),
+        "clear" => return ShellAction::ClearLogs,
+        "info" => push_log(logs, String::from("NEMONOS X86_64 DESKTOP + NMONFS1"), COL_INFO),
+        "echo" => push_log(logs, String::from(rest), COL_OK),
+        "reboot" => interrupts::reboot(),
+        "ls" => push_log(logs, fs::ls_summary(), COL_TEXT),
+        "touch" => {
+            let (file, _) = split_first_arg(rest);
+            report(logs, fs::touch(file), "CREATED", COL_OK);
+        }
+        "write" => {
+            let (file, data) = split_first_arg(rest);
+            report(logs, fs::write(file, data).map(|_| ()), "WRITTEN", COL_OK);
+        }
+        "cat" => {
+            let (file, _) = split_first_arg(rest);
+            match fs::cat(file) {
+                Ok(content) => {
+                    let clean: String = content.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                    push_log(logs, clean, COL_TEXT);
+                }
+                Err(e) => push_log(logs, String::from(e), COL_ERR),
+            }
+        }
+        "rm" => {
+            let (file, _) = split_first_arg(rest);
+            report(logs, fs::rm(file), "REMOVED", COL_WARN);
+        }
+        "diskread" => {
+            let (lba_str, _) = split_first_arg(rest);
+            match parse_u32_dec(lba_str) {
+                Some(lba) => match disk::sector_preview_line(lba) {
+                    Ok(line) => push_log(logs, line, COL_OK),
+                    Err(e) => push_log(logs, String::from(e), COL_ERR),
+                },
+                None => push_log(logs, String::from("USAGE: DISKREAD <LBA>"), COL_WARN),
+            }
+        }
+        "hexdump" => {
+            let (lba_str, tail) = split_first_arg(rest);
+            let offset = if tail.is_empty() { Some(0) } else { parse_u32_dec(split_first_arg(tail).0) };
+            match (parse_u32_dec(lba_str), offset) {
+                (Some(lba), Some(off)) => match disk::hexdump_line(lba, off as usize) {
+                    Ok(line) => push_log(logs, line, COL_OK),
+                    Err(e) => push_log(logs, String::from(e), COL_ERR),
+                },
+                _ => push_log(logs, String::from("USAGE: HEXDUMP <LBA> [OFFSET]"), COL_WARN),
+            }
+        }
+        "diskwrite" => {
+            let (lba_str, text) = split_first_arg(rest);
+            match parse_u32_dec(lba_str) {
+                Some(lba) => report(logs, disk::write_sector_ascii(lba, text), "DISK WRITTEN", COL_OK),
+                None => push_log(logs, String::from("USAGE: DISKWRITE <LBA> <TXT>"), COL_WARN),
+            }
+        }
+        "save" => match fs::save_to_disk() {
+            Ok(n) => push_log(logs, format!("SAVED {} FILES", n), COL_OK),
+            Err(e) => push_log(logs, String::from(e), COL_ERR),
+        },
+        "load" => match fs::load_from_disk() {
+            Ok(n) => push_log(logs, format!("LOADED {} FILES", n), COL_OK),
+            Err(e) => push_log(logs, String::from(e), COL_ERR),
+        },
+        "install" => match install_system() {
+            Ok(n) => push_log(logs, format!("INSTALLED ({} FILES) OK", n), COL_OK),
+            Err(e) => push_log(logs, String::from(e), COL_ERR),
+        },
+        "setup" => return ShellAction::OpenSetup,
+        "menu" => return ShellAction::ToggleMenu,
+        "icons" => return ShellAction::GoDesktop,
+        _ => push_log(logs, format!("UNKNOWN COMMAND: {}", name), COL_ERR),
+    }
+    ShellAction::None
+}
+
+// ---------------------------------------------------------------------------
+// Desenho da interface
+// ---------------------------------------------------------------------------
 
 fn draw_rect_outline(buf: &mut [u8], info: FrameBufferInfo, x0: usize, y0: usize, w: usize, h: usize, rgb: [u8; 3]) {
-    if w == 0 || h == 0 { return; }
+    if w == 0 || h == 0 {
+        return;
+    }
     fill_rect(buf, info, x0, y0, w, 2, rgb);
     fill_rect(buf, info, x0, y0 + h.saturating_sub(2), w, 2, rgb);
     fill_rect(buf, info, x0, y0, 2, h, rgb);
@@ -392,17 +491,13 @@ fn draw_windows_installer(buf: &mut [u8], info: FrameBufferInfo, step: u8, progr
         fill_rect(buf, info, bar_x + 2, bar_y + 2, fill_w, bar_h.saturating_sub(4), bar_fill);
     }
 
-    let hint = if step >= 2 {
-        "ENTER: RETURN TO SHELL"
-    } else {
-        "ENTER: INSTALL NMONFS1"
-    };
-    draw_text_scaled(buf, info, hint, 36, 360, 2, [0xfb, 0xbc, 0x05]);
+    let hint = if step >= 2 { "ENTER: RETURN TO SHELL" } else { "ENTER: INSTALL NMONFS1" };
+    // Antes o texto ficava em coordenada fixa (36, 360), fora da janela em várias resoluções.
+    draw_text_scaled(buf, info, hint, win_x + pad, bar_y + bar_h + 16, 2, [0xfb, 0xbc, 0x05]);
 }
 
-
 fn draw_taskbar(buf: &mut [u8], info: FrameBufferInfo, active_app: &str, ticks: u64) {
-    let scale = if info.height >= 900 { 2 } else { 2 };
+    let scale = 2;
     let bar_h = 8 * scale + 16;
     let y0 = info.height.saturating_sub(bar_h);
     let bar_bg = [0x18, 0x1c, 0x24];
@@ -422,28 +517,14 @@ fn draw_taskbar(buf: &mut [u8], info: FrameBufferInfo, active_app: &str, ticks: 
     fill_rect(buf, info, app_x, y0 + 4, app_w, bar_h.saturating_sub(8), pill_bg);
     draw_text_scaled(buf, info, active_app, app_x + 8, y0 + 8, scale, [0x4c, 0x8b, 0xf5]);
 
-    let right_x = info.width.saturating_sub(14 * 8 * scale);
-    let mut clk = String::from("T:");
-    let mut v = ticks;
-    if v == 0 {
-        clk.push('0');
-        let mut buf_d = [0u8; 20];
-        let mut i = buf_d.len();
-        while v > 0 {
-            i -= 1;
-            buf_d[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        for &b in &buf_d[i..] {
-            clk.push(b as char);
-        }
-    }
+    // Antes o laço que gera os dígitos estava dentro do `if ticks == 0`,
+    // então o contador nunca passava de "T:".
+    let clk = format!("T:{}", ticks);
+    let right_x = info.width.saturating_sub(clk.len() * 8 * scale + 16);
     draw_text_scaled(buf, info, &clk, right_x, y0 + 8, scale, [0x34, 0xa8, 0x53]);
 }
 
-
 fn draw_sys_window(buf: &mut [u8], info: FrameBufferInfo, ticks: u64) {
-    let bg = [0x10, 0x18, 0x26];
     let win_bg = [0x1c, 0x22, 0x2d];
     let border = [0x6c, 0x82, 0x9e];
     let title_bar = [0x24, 0x58, 0x99];
@@ -465,12 +546,75 @@ fn draw_sys_window(buf: &mut [u8], info: FrameBufferInfo, ticks: u64) {
     draw_text_scaled(buf, info, "NEMONOS SYSTEM MONITOR", win_x + pad, win_y + 10, scale, [0xff, 0xff, 0xff]);
 
     let y1 = win_y + title_h + 24;
+    let row = 8 * scale + 14;
     draw_text_scaled(buf, info, "ARCH: X86_64   FS: NMONFS1 (LBA 64+)", win_x + pad, y1, scale, [0x4c, 0x8b, 0xf5]);
-    draw_text_scaled(buf, info, "DISK: ATA PIO LBA28 (0x1F0..0x1F7)", win_x + pad, y1 + 8 * scale + 14, scale, [0x34, 0xa8, 0x53]);
-    draw_text_scaled(buf, info, "F1: SETUP   F2: SHELL   F3: SYSINFO", win_x + pad, y1 + (8 * scale + 14) * 2, scale, [0xfb, 0xbc, 0x05]);
+    draw_text_scaled(buf, info, "DISK: ATA PIO LBA28 (0x1F0..0x1F7)", win_x + pad, y1 + row, scale, [0x34, 0xa8, 0x53]);
+    // A janela antigamente anunciava F1/F2/F3, que não são tratadas em lugar nenhum.
+    draw_text_scaled(buf, info, "ESC: DESKTOP   TAB: MENU", win_x + pad, y1 + row * 2, scale, [0xfb, 0xbc, 0x05]);
     let _ = ticks;
 }
 
+fn draw_shell_window(buf: &mut [u8], info: FrameBufferInfo, bar_h: usize, line: &str, logs: &[LogEntry], scroll_offset: usize) {
+    let win_bg = [0x0c, 0x10, 0x18];
+    let border = [0x6c, 0x82, 0x9e];
+    let title_bar = [0x1f, 0x7a, 0x3f];
+    let scale = 2;
+    let cw = 8 * scale; // largura de uma célula de caractere
+    let line_h = 8 * scale + 6;
+    let pad = 12;
+
+    let usable_h = info.height.saturating_sub(bar_h);
+    let win_x = 40;
+    let win_y = 24;
+    let win_w = info.width.saturating_sub(win_x * 2);
+    let win_h = usable_h.saturating_sub(win_y + 16);
+    if win_w < cw * 8 || win_h < line_h * 6 {
+        return;
+    }
+
+    fill_rect(buf, info, win_x, win_y, win_w, win_h, win_bg);
+    draw_rect_outline(buf, info, win_x, win_y, win_w, win_h, border);
+    let title_h = 8 * scale + 14;
+    fill_rect(buf, info, win_x + 2, win_y + 2, win_w - 4, title_h, title_bar);
+    draw_text_scaled(buf, info, "NEMONOS SHELL  ESC:DESKTOP TAB:MENU PGUP/PGDN:SCROLL", win_x + pad, win_y + 9, scale, [0xff, 0xff, 0xff]);
+
+    let inner_x = win_x + pad;
+    let max_cols = ((win_w - pad * 2) / cw).max(1);
+    let body_top = win_y + title_h + 12;
+    let prompt_y = win_y + win_h - line_h - 10;
+    fill_rect(buf, info, win_x + 2, prompt_y - 6, win_w - 4, 2, border);
+
+    // Quebra cada entrada em linhas visuais de até `max_cols` caracteres.
+    let mut vlines: Vec<(&[u8], [u8; 3])> = Vec::new();
+    for entry in logs {
+        let bytes = entry.text.as_bytes();
+        if bytes.is_empty() {
+            vlines.push((bytes, entry.color));
+        } else {
+            for chunk in bytes.chunks(max_cols) {
+                vlines.push((chunk, entry.color));
+            }
+        }
+    }
+
+    let out_h = prompt_y.saturating_sub(8 + body_top);
+    let visible = (out_h / line_h).max(1);
+    let total = vlines.len();
+    let max_offset = total.saturating_sub(visible);
+    let eff_offset = scroll_offset.min(max_offset);
+    let end_idx = total - eff_offset;
+    let start_idx = end_idx.saturating_sub(visible);
+    for (row_idx, (bytes, color)) in vlines[start_idx..end_idx].iter().enumerate() {
+        draw_bytes_scaled(buf, info, bytes, inner_x, body_top + row_idx * line_h, scale, *color);
+    }
+
+    let mut prompt = String::from("> ");
+    prompt.push_str(line);
+    prompt.push('_');
+    let pb = prompt.as_bytes();
+    let skip = pb.len().saturating_sub(max_cols);
+    draw_bytes_scaled(buf, info, &pb[skip..], inner_x, prompt_y, scale, COL_WARN);
+}
 
 fn draw_desktop_icons(buf: &mut [u8], info: FrameBufferInfo, selected: usize, bar_h: usize) {
     let usable_h = info.height.saturating_sub(bar_h);
@@ -483,24 +627,27 @@ fn draw_desktop_icons(buf: &mut [u8], info: FrameBufferInfo, selected: usize, ba
     let cy3 = (usable_h * 45) / 100;
     draw_rect_outline(buf, info, cx3.saturating_sub(48), cy3.saturating_sub(48), 96, 96, [0x7c, 0x8c, 0xd8]);
 
-    let scale = if info.height >= 900 { 2 } else { 2 };
-    let icon_w = 12 * 8 * scale + 16;
-    let icon_h = 8 * scale + 28;
-    let x0 = 28;
-    let mut y0 = 28;
     let labels = ["SETUP", "SHELL", "SYSINFO"];
     let accents = [[0x00, 0x67, 0xc0], [0x34, 0xa8, 0x53], [0xfb, 0xbc, 0x05]];
 
     for (idx, &lbl) in labels.iter().enumerate() {
+        let (x0, y0) = icon_origin(idx);
         let is_sel = idx == selected;
         let card_bg = if is_sel { [0x26, 0x35, 0x4d] } else { [0x17, 0x22, 0x33] };
         let border_c = if is_sel { [0x4c, 0x8b, 0xf5] } else { [0x3a, 0x4b, 0x63] };
-        fill_rect(buf, info, x0, y0, icon_w, icon_h, card_bg);
-        draw_rect_outline(buf, info, x0, y0, icon_w, icon_h, border_c);
-        fill_rect(buf, info, x0 + 6, y0 + 6, 12, icon_h.saturating_sub(12), accents[idx]);
-        draw_text_scaled(buf, info, lbl, x0 + 24, y0 + (icon_h.saturating_sub(8 * scale)) / 2, scale, [0xf8, 0xf9, 0xfa]);
-        y0 = y0.saturating_add(icon_h + 16);
+        fill_rect(buf, info, x0, y0, ICON_W, ICON_H, card_bg);
+        draw_rect_outline(buf, info, x0, y0, ICON_W, ICON_H, border_c);
+        fill_rect(buf, info, x0 + 6, y0 + 6, 12, ICON_H.saturating_sub(12), accents[idx]);
+        draw_text_scaled(buf, info, lbl, x0 + 24, y0 + (ICON_H.saturating_sub(8 * ICON_SCALE)) / 2, ICON_SCALE, [0xf8, 0xf9, 0xfa]);
     }
+}
+
+const ICON_SCALE: usize = 2;
+const ICON_W: usize = 12 * 8 * ICON_SCALE + 16;
+const ICON_H: usize = 8 * ICON_SCALE + 28;
+
+fn icon_origin(idx: usize) -> (usize, usize) {
+    (28, 28 + idx * (ICON_H + 16))
 }
 
 fn draw_start_menu(buf: &mut [u8], info: FrameBufferInfo, selected_item: usize, bar_h: usize) {
@@ -526,7 +673,6 @@ fn draw_start_menu(buf: &mut [u8], info: FrameBufferInfo, selected_item: usize, 
     }
 }
 
-
 fn draw_cursor(buf: &mut [u8], info: FrameBufferInfo, cx: usize, cy: usize) {
     for row in 0..11usize {
         let span = (row / 2) + 1;
@@ -539,12 +685,13 @@ fn draw_cursor(buf: &mut [u8], info: FrameBufferInfo, cx: usize, cy: usize) {
                 } else {
                     [0xff, 0xff, 0xff]
                 };
-                fill_rect(buf, info, px, py, 1, 1, color);
+                put_pixel(buf, info, px, py, color);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_desktop_scene(
     buf: &mut [u8],
     info: FrameBufferInfo,
@@ -557,43 +704,53 @@ fn render_desktop_scene(
     start_menu_open: bool,
     menu_selected: usize,
     ui_ticks: u64,
+    shell_line: &str,
+    logs: &[LogEntry],
+    scroll_offset: usize,
 ) {
-    draw_desktop_icons(buf, info, icon_selected, bar_h);
-    if active_win == "SETUP" {
-        draw_windows_installer(buf, info, installer_step, installer_pct, installer_status);
-    } else if active_win == "SYSINFO" {
-        draw_sys_window(buf, info, ui_ticks);
+    // Cada tela desenha o próprio fundo; antes os ícones eram desenhados e logo
+    // apagados por um segundo desenho do wallpaper nas janelas.
+    match active_win {
+        "SETUP" => draw_windows_installer(buf, info, installer_step, installer_pct, installer_status),
+        "SYSINFO" => draw_sys_window(buf, info, ui_ticks),
+        "SHELL" => {
+            draw_nemonos_wallpaper(buf, info);
+            draw_shell_window(buf, info, bar_h, shell_line, logs, scroll_offset);
+        }
+        _ => draw_desktop_icons(buf, info, icon_selected, bar_h),
     }
     if start_menu_open {
         draw_start_menu(buf, info, menu_selected, bar_h);
     }
     draw_taskbar(buf, info, active_win, ui_ticks);
-    let cur_x = 24 + (icon_selected % 3) * 18;
-    let cur_y = 64 + icon_selected * 44;
-    draw_cursor(buf, info, cur_x, cur_y);
+    if active_win == "DESKTOP" && !start_menu_open {
+        // Ponteiro acompanha exatamente o ícone selecionado.
+        let (ix, iy) = icon_origin(icon_selected);
+        draw_cursor(buf, info, ix + ICON_W - 40, iy + ICON_H / 2);
+    }
+}
+
+fn halt_loop() -> ! {
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-if let Some(framebuffer) = boot_info.framebuffer.as_mut() {
-let info = framebuffer.info();
-let buffer = framebuffer.buffer_mut();
+    // Heap, serial e interrupções são inicializados antes de qualquer coisa que possa
+    // falhar, inclusive o caso sem framebuffer (antes ficava mudo, sem log algum).
+    allocator::init_heap();
+    serial::init();
+    interrupts::init();
 
-draw_nemonos_wallpaper(buffer, info);
-let is_fhd = info.width >= 1600 && info.height >= 900;
-let margin_x = if is_fhd { 48 } else { 24 };
-let title_y = if is_fhd { 64 } else { 40 };
-let title_scale = if is_fhd { 4 } else { 3 };
-let scale = if is_fhd { 4 } else { 3 };
-let step = 8 * scale;
-let prompt_y = title_y + 8 * title_scale + (if is_fhd { 28 } else { 16 });
-let output_y = prompt_y + step + (if is_fhd { 24 } else { 12 });
-let out_scale = if is_fhd { 3 } else { 2 };
+    let Some(framebuffer) = boot_info.framebuffer.as_mut() else {
+        serial_println!("[NemonOS] bootloader nao forneceu framebuffer");
+        halt_loop();
+    };
+    let info = framebuffer.info();
+    let buffer = framebuffer.buffer_mut();
 
-allocator::init_heap();
-serial::init();
-interrupts::init();
-
-serial_println!("[NemonOS] Booting x86_64 ({}x{})", info.width, info.height);
+    serial_println!("[NemonOS] Booting x86_64 ({}x{})", info.width, info.height);
 
     let mut line = String::new();
     let mut history: Vec<String> = Vec::new();
@@ -609,134 +766,113 @@ serial_println!("[NemonOS] Booting x86_64 ({}x{})", info.width, info.height);
     let mut installer_step: u8 = 0;
     let mut installer_pct: usize = 15;
     let mut installer_status = String::from("READY TO INSTALL ON ATA DISK");
+
+    // Redesenha a cena inteira com o estado atual.
+    macro_rules! redraw {
+        () => {
+            render_desktop_scene(
+                buffer,
+                info,
+                bar_h,
+                icon_selected,
+                active_win,
+                installer_step,
+                installer_pct,
+                &installer_status,
+                start_menu_open,
+                menu_selected,
+                ui_ticks,
+                &line,
+                &logs,
+                scroll_offset,
+            )
+        };
+    }
+
     while interrupts::pop_key().is_some() {}
-    render_desktop_scene(
-        buffer,
-        info,
-        bar_h,
-        icon_selected,
-        active_win,
-        installer_step,
-        installer_pct,
-        &installer_status,
-        start_menu_open,
-        menu_selected,
-        ui_ticks,
-    );
+    redraw!();
 
     loop {
-        if let Some(ev) = interrupts::pop_key() {
-            let ev_name = match ev {
-                KeyEvent::Up => "UP",
-                KeyEvent::Down => "DOWN",
-                KeyEvent::Enter => "ENTER",
-                KeyEvent::Tab => "TAB",
-                KeyEvent::Backspace => "BKSP",
-                KeyEvent::Char(c) => if c == 27 { "ESC" } else { "CHAR" },
-                KeyEvent::PageUp => "PGUP",
-                KeyEvent::PageDown => "PGDN",
-                KeyEvent::ClearScreen => "CLS",
-            };
-            serial_println!("[KEY] ev={} win={} menu={} icon={} sel={}", ev_name, active_win, start_menu_open, icon_selected, menu_selected);
-            ui_ticks = ui_ticks.wrapping_add(1);
-
-            if let KeyEvent::Char(27) = ev {
-                if start_menu_open {
-                    start_menu_open = false;
-                } else if active_win != "DESKTOP" {
-                    active_win = "DESKTOP";
-                }
-                render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
+        let ev = match interrupts::pop_key() {
+            Some(ev) => ev,
+            None => {
+                interrupts::wait_for_key();
                 continue;
             }
+        };
+        ui_ticks = ui_ticks.wrapping_add(1);
+        serial_println!(
+            "[KEY] ev={:?} win={} menu={} icon={} sel={}",
+            ev,
+            active_win,
+            start_menu_open,
+            icon_selected,
+            menu_selected
+        );
 
+        if ev == KeyEvent::Escape {
             if start_menu_open {
-                match ev {
-                    KeyEvent::Up => menu_selected = (menu_selected + 3) % 4,
-                    KeyEvent::Down => menu_selected = (menu_selected + 1) % 4,
-                    KeyEvent::Tab => { start_menu_open = false; }
-                    KeyEvent::Enter => {
-                        start_menu_open = false;
-                        match menu_selected {
-                            0 => active_win = "SETUP",
-                            1 => {
-                                active_win = "SHELL";
-                                render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                                
-                                render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                                draw_taskbar(buffer, info, "SHELL", ui_ticks);
-                            }
-                            2 => active_win = "SYSINFO",
-                            _ => {
-                                serial_println!("[NEMONOS] Reboot from Start Menu");
-                                { unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE); } loop { x86_64::instructions::hlt(); } }
-                            }
+                start_menu_open = false;
+            } else if active_win != "DESKTOP" {
+                active_win = "DESKTOP";
+            }
+            redraw!();
+            continue;
+        }
+
+        if start_menu_open {
+            match ev {
+                KeyEvent::Up => menu_selected = (menu_selected + 3) % 4,
+                KeyEvent::Down => menu_selected = (menu_selected + 1) % 4,
+                KeyEvent::Tab => start_menu_open = false,
+                KeyEvent::Enter => {
+                    start_menu_open = false;
+                    match menu_selected {
+                        0 => active_win = "SETUP",
+                        1 => active_win = "SHELL",
+                        2 => active_win = "SYSINFO",
+                        _ => {
+                            serial_println!("[NEMONOS] Reboot from Start Menu");
+                            interrupts::reboot();
                         }
                     }
-                    _ => {}
                 }
-                if active_win == "SHELL" && !start_menu_open {
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    draw_taskbar(buffer, info, "SHELL", ui_ticks);
-                } else {
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                }
-                continue;
+                _ => {}
             }
+            redraw!();
+            continue;
+        }
 
-            if active_win == "SETUP" {
+        match active_win {
+            "SETUP" => {
                 match ev {
-                    KeyEvent::Tab => {
-                        start_menu_open = true;
-                        render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    }
+                    KeyEvent::Tab => start_menu_open = true,
                     KeyEvent::Enter => {
                         if installer_step < 2 {
                             installer_step = 1;
                             installer_pct = 50;
                             installer_status = String::from("WRITING LBA63 + NMONFS1...");
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            let _ = fs::touch("version");
-                            let _ = fs::write("version", "0.2.0-x86_64");
-                            let _ = fs::touch("motd");
-                            let _ = fs::write("motd", "INSTALLED NEMONOS READY");
-                            match disk::write_sector_ascii(63, "NEMONOS_INSTALLED_V1") {
-                                Ok(()) => match fs::save_to_disk() {
-                                    Ok(n) => {
-                                        installer_step = 2;
-                                        installer_pct = 100;
-                                        let mut done = String::from("INSTALLED (");
-                                        done.push((b'0' + (n % 10) as u8) as char);
-                                        done.push_str(" FILES) OK");
-                                        installer_status = done;
-                                    }
-                                    Err(e) => {
-                                        installer_pct = 100;
-                                        installer_status = String::from(e);
-                                    }
-                                },
-                                Err(e) => {
+                            redraw!();
+                            match install_system() {
+                                Ok(n) => {
+                                    installer_step = 2;
                                     installer_pct = 100;
-                                    installer_status = String::from(e);
+                                    installer_status = format!("INSTALLED ({} FILES) OK", n);
+                                }
+                                Err(e) => {
+                                    // Em caso de erro a barra não vai a 100%; ENTER tenta de novo.
+                                    installer_status = format!("ERROR: {} (ENTER TO RETRY)", e);
                                 }
                             }
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
                         } else {
                             active_win = "SHELL";
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            draw_taskbar(buffer, info, "SHELL", ui_ticks);
                         }
                     }
                     _ => {}
                 }
-                continue;
+                redraw!();
             }
-
-            if active_win == "DESKTOP" {
+            "DESKTOP" => {
                 match ev {
                     KeyEvent::Up => icon_selected = (icon_selected + 2) % 3,
                     KeyEvent::Down => icon_selected = (icon_selected + 1) % 3,
@@ -747,178 +883,86 @@ serial_println!("[NemonOS] Booting x86_64 ({}x{})", info.width, info.height);
                             1 => "SHELL",
                             _ => "SYSINFO",
                         };
-                        if active_win == "SHELL" {
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            draw_taskbar(buffer, info, "SHELL", ui_ticks);
-                            continue;
+                    }
+                    _ => {}
+                }
+                redraw!();
+            }
+            "SYSINFO" => {
+                if ev == KeyEvent::Tab {
+                    start_menu_open = true;
+                }
+                redraw!();
+            }
+            _ => {
+                // SHELL
+                match ev {
+                    KeyEvent::Tab => start_menu_open = true,
+                    KeyEvent::PageUp => scroll_offset = (scroll_offset + 5).min(MAX_LOGS * 4),
+                    KeyEvent::PageDown => scroll_offset = scroll_offset.saturating_sub(5),
+                    KeyEvent::ClearScreen => {
+                        logs.clear();
+                        scroll_offset = 0;
+                    }
+                    KeyEvent::Up => {
+                        if !history.is_empty() {
+                            let idx = match hist_idx {
+                                None => history.len() - 1,
+                                Some(i) => i.saturating_sub(1),
+                            };
+                            hist_idx = Some(idx);
+                            line = history[idx].clone();
+                        }
+                    }
+                    KeyEvent::Down => {
+                        if let Some(i) = hist_idx {
+                            if i + 1 < history.len() {
+                                hist_idx = Some(i + 1);
+                                line = history[i + 1].clone();
+                            } else {
+                                hist_idx = None;
+                                line.clear();
+                            }
+                        }
+                    }
+                    KeyEvent::Char(c) => {
+                        if line.len() < MAX_LINE {
+                            line.push(c as char);
+                        }
+                    }
+                    KeyEvent::Backspace => {
+                        line.pop();
+                    }
+                    KeyEvent::Enter => {
+                        let cmd = String::from(line.trim());
+                        line.clear();
+                        hist_idx = None;
+                        scroll_offset = 0;
+                        if !cmd.is_empty() {
+                            if history.len() >= MAX_HISTORY {
+                                history.remove(0);
+                            }
+                            history.push(cmd.clone());
+                            push_log(&mut logs, format!("> {}", cmd), COL_INFO);
+                            match run_command(&cmd, &mut logs) {
+                                ShellAction::None => {}
+                                ShellAction::ClearLogs => logs.clear(),
+                                ShellAction::OpenSetup => active_win = "SETUP",
+                                ShellAction::ToggleMenu => start_menu_open = !start_menu_open,
+                                ShellAction::GoDesktop => active_win = "DESKTOP",
+                            }
                         }
                     }
                     _ => {}
                 }
-                render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                continue;
-            }
-
-            if active_win == "SYSINFO" {
-                if let KeyEvent::Tab = ev {
-                    start_menu_open = true;
-                }
-                render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                continue;
-            }
-
-            match ev {
-                KeyEvent::Tab => {
-                    start_menu_open = true;
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                }
-                KeyEvent::Char(c) => {
-                    if line.len() < 96 {
-                        line.push(c as char);
-                        render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    }
-                }
-                KeyEvent::Backspace => {
-                    line.pop();
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                }
-                KeyEvent::Enter => {
-                    let cmd = line.trim();
-                    if !cmd.is_empty() {
-                        history.push(String::from(cmd));
-                        hist_idx = None;
-                        if cmd == "clear" {
-                            logs.clear();
-                            scroll_offset = 0;
-                        } else if cmd == "help" {
-                            logs.push(LogEntry { text: String::from("HELP CLEAR INFO ECHO REBOOT LS TOUCH WRITE CAT RM DISKREAD HEXDUMP DISKWRITE SAVE LOAD INSTALL SETUP MENU ICONS"), color: [0xf8, 0xf9, 0xfa] });
-                        } else if cmd == "info" {
-                            logs.push(LogEntry { text: String::from("NEMONOS X86_64 DESKTOP + NMONFS1"), color: [0x4c, 0x8b, 0xf5] });
-                        } else if let Some(rest) = cmd.strip_prefix("echo ") {
-                            logs.push(LogEntry { text: String::from(rest), color: [0x34, 0xa8, 0x53] });
-                        } else if cmd == "reboot" {
-                            { unsafe { x86_64::instructions::port::Port::<u8>::new(0x64).write(0xFE); } loop { x86_64::instructions::hlt(); } }
-                        } else if cmd == "ls" {
-                            logs.push(LogEntry { text: fs::ls_summary(), color: [0xf8, 0xf9, 0xfa] });
-                        } else if let Some(rest) = cmd.strip_prefix("touch ") {
-                            let (name, _) = split_first_arg(rest);
-                            match fs::touch(name) {
-                                Ok(()) => logs.push(LogEntry { text: String::from("CREATED"), color: [0x34, 0xa8, 0x53] }),
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if let Some(rest) = cmd.strip_prefix("write ") {
-                            let (name, data) = split_first_arg(rest);
-                            match fs::write(name, data) {
-                                Ok(_) => logs.push(LogEntry { text: String::from("WRITTEN"), color: [0x34, 0xa8, 0x53] }),
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if let Some(rest) = cmd.strip_prefix("cat ") {
-                            let (name, _) = split_first_arg(rest);
-                            match fs::cat(name) {
-                                Ok(content) => logs.push(LogEntry { text: content, color: [0xf8, 0xf9, 0xfa] }),
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if let Some(rest) = cmd.strip_prefix("rm ") {
-                            let (name, _) = split_first_arg(rest);
-                            match fs::rm(name) {
-                                Ok(()) => logs.push(LogEntry { text: String::from("REMOVED"), color: [0xfb, 0xbc, 0x05] }),
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if let Some(rest) = cmd.strip_prefix("hexdump ") {
-                            let (lba_str, _) = split_first_arg(rest);
-                            match parse_u32_dec(lba_str) {
-                                Some(lba) => match disk::hexdump_line(lba, 0) {
-                                    Ok(h0) => logs.push(LogEntry { text: h0, color: [0x34, 0xa8, 0x53] }),
-                                    Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                                },
-                                None => logs.push(LogEntry { text: String::from("USAGE: HEXDUMP <LBA>"), color: [0xfb, 0xbc, 0x05] }),
-                            }
-                        } else if let Some(rest) = cmd.strip_prefix("diskwrite ") {
-                            let (lba_str, text) = split_first_arg(rest);
-                            match parse_u32_dec(lba_str) {
-                                Some(lba) => match disk::write_sector_ascii(lba, text) {
-                                    Ok(()) => logs.push(LogEntry { text: String::from("DISK WRITTEN"), color: [0x34, 0xa8, 0x53] }),
-                                    Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                                },
-                                None => logs.push(LogEntry { text: String::from("USAGE: DISKWRITE <LBA> <TXT>"), color: [0xfb, 0xbc, 0x05] }),
-                            }
-                        } else if cmd == "save" {
-                            match fs::save_to_disk() {
-                                Ok(n) => {
-                                    let mut msg = String::from("SAVED ");
-                                    msg.push((b'0' + (n % 10) as u8) as char);
-                                    msg.push_str(" FILES");
-                                    logs.push(LogEntry { text: msg, color: [0x34, 0xa8, 0x53] });
-                                }
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if cmd == "load" {
-                            match fs::load_from_disk() {
-                                Ok(n) => {
-                                    let mut msg = String::from("LOADED ");
-                                    msg.push((b'0' + (n % 10) as u8) as char);
-                                    msg.push_str(" FILES");
-                                    logs.push(LogEntry { text: msg, color: [0x34, 0xa8, 0x53] });
-                                }
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if cmd == "install" {
-                            let _ = fs::touch("version");
-                            let _ = fs::write("version", "0.2.0-x86_64");
-                            let _ = fs::touch("motd");
-                            let _ = fs::write("motd", "INSTALLED NEMONOS READY");
-                            match disk::write_sector_ascii(63, "NEMONOS_INSTALLED_V1") {
-                                Ok(()) => match fs::save_to_disk() {
-                                    Ok(n) => {
-                                        let mut msg = String::from("INSTALLED (");
-                                        msg.push((b'0' + (n % 10) as u8) as char);
-                                        msg.push_str(" FILES) OK");
-                                        logs.push(LogEntry { text: msg, color: [0x34, 0xa8, 0x53] });
-                                    }
-                                    Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                                },
-                                Err(e) => logs.push(LogEntry { text: String::from(e), color: [0xea, 0x43, 0x35] }),
-                            }
-                        } else if cmd == "setup" {
-                            active_win = "SETUP";
-                            line.clear();
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            continue;
-                        } else if cmd == "menu" {
-                            start_menu_open = !start_menu_open;
-                            line.clear();
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            continue;
-                        } else if cmd == "icons" {
-                            active_win = "DESKTOP";
-                            line.clear();
-                            render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                            continue;
-}
-                    }
-                    line.clear();
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    
-                    render_desktop_scene(buffer, info, bar_h, icon_selected, active_win, installer_step, installer_pct, &installer_status, start_menu_open, menu_selected, ui_ticks);
-                    draw_taskbar(buffer, info, "SHELL", ui_ticks);
-                }
-                _ => {}
+                redraw!();
             }
         }
-        x86_64::instructions::hlt();
     }
 }
-        loop {
-            x86_64::instructions::hlt();
-        }
-    }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     serial_println!("[PANIC] {}", info);
-    loop {
-        x86_64::instructions::hlt();
-    }
+    halt_loop();
 }
