@@ -19,10 +19,47 @@ fn ensure_data_disk(path: &Path) {
     }
 }
 
+/// Escolhe um "backend" de áudio que o QEMU deste computador tenha.
+/// `NEMONOS_AUDIO=none` desliga o som; `NEMONOS_AUDIO=alsa` (por exemplo) força um.
+fn audio_backend() -> Option<String> {
+    if let Ok(v) = std::env::var("NEMONOS_AUDIO") {
+        return if v.is_empty() || v == "none" { None } else { Some(v) };
+    }
+    let out = Command::new("qemu-system-x86_64").args(["-audiodev", "help"]).output().ok()?;
+    let list = String::from_utf8_lossy(&out.stdout).to_string();
+    let have: Vec<&str> = list.lines().map(|l| l.trim()).collect();
+    ["pipewire", "pa", "coreaudio", "dsound", "alsa", "sdl"]
+        .iter()
+        .find(|b| have.contains(b))
+        .map(|b| b.to_string())
+}
+
 fn main() {
     let bios_img = env!("BIOS_IMAGE");
     let data_disk = Path::new(DATA_DISK);
     ensure_data_disk(data_disk);
+
+    let mut extra: Vec<String> = vec![
+        // placa de rede Intel e1000 com a rede "user" do QEMU (DHCP e internet via NAT)
+        "-netdev".into(),
+        "user,id=net0".into(),
+        "-device".into(),
+        "e1000,netdev=net0".into(),
+    ];
+    match audio_backend() {
+        Some(b) => {
+            println!("[runner] som: Intel HDA via {b} (NEMONOS_AUDIO=none para desligar)");
+            extra.extend([
+                "-audiodev".into(),
+                format!("{b},id=snd0"),
+                "-device".into(),
+                "intel-hda".into(),
+                "-device".into(),
+                "hda-duplex,audiodev=snd0".into(),
+            ]);
+        }
+        None => println!("[runner] som desligado"),
+    }
 
     let status = Command::new("qemu-system-x86_64")
         .args([
@@ -35,7 +72,8 @@ fn main() {
             "base=localtime",
             // usa KVM se existir (bem mais rápido); senão cai para emulação
             "-machine",
-            "accel=kvm:tcg",
+            // vmport: mouse absoluto (o cursor segue o ponteiro sem capturar)
+            "accel=kvm:tcg,vmport=on",
             "-serial",
             "stdio",
             "-drive",
@@ -43,6 +81,7 @@ fn main() {
             "-drive",
             &format!("format=raw,file={},if=ide,index=1,media=disk", data_disk.display()),
         ])
+        .args(&extra)
         .status()
         .expect("Falha ao executar qemu-system-x86_64");
 

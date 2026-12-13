@@ -43,7 +43,10 @@ pub enum KeyEvent {
 pub enum Event {
     Key(KeyEvent),
     /// Movimento relativo (y já invertido: positivo = para baixo) e botões (bit0 = esquerdo).
-    Mouse { dx: i16, dy: i16, buttons: u8 },
+    /// `wheel`: roda (positivo = para baixo/"rolar para trás").
+    Mouse { dx: i16, dy: i16, buttons: u8, wheel: i8 },
+    /// Posição absoluta 0..65535 em cada eixo (vmmouse do QEMU/VMware).
+    MouseAbs { x: u16, y: u16, buttons: u8, wheel: i8 },
 }
 
 // ---- Fila de eventos sem alocação -----------------------------------------
@@ -71,15 +74,21 @@ impl EventQueue {
         // Movimentos de mouse seguidos são somados para a fila não encher.
         if self.len > 0 {
             let last = (self.head + self.len - 1) % QUEUE_CAP;
-            if let (Event::Mouse { dx, dy, buttons }, Event::Mouse { dx: ndx, dy: ndy, buttons: nb }) = (self.buf[last], ev) {
-                if buttons == nb {
+            match (self.buf[last], ev) {
+                (Event::Mouse { dx, dy, buttons, wheel }, Event::Mouse { dx: ndx, dy: ndy, buttons: nb, wheel: nw }) if buttons == nb => {
                     self.buf[last] = Event::Mouse {
                         dx: dx.saturating_add(ndx),
                         dy: dy.saturating_add(ndy),
                         buttons,
+                        wheel: wheel.saturating_add(nw),
                     };
                     return;
                 }
+                (Event::MouseAbs { buttons, wheel, .. }, Event::MouseAbs { x, y, buttons: nb, wheel: nw }) if buttons == nb => {
+                    self.buf[last] = Event::MouseAbs { x, y, buttons, wheel: wheel.saturating_add(nw) };
+                    return;
+                }
+                _ => {}
             }
         }
         if self.len == QUEUE_CAP {
@@ -100,6 +109,20 @@ impl EventQueue {
 }
 
 static QUEUE: Mutex<EventQueue> = Mutex::new(EventQueue::new());
+
+/// Coloca um evento na fila (fora de interrupção).
+pub fn push_event(ev: Event) {
+    x86_64::instructions::interrupts::without_interrupts(|| QUEUE.lock().push(ev));
+}
+
+/// Com o vmmouse ligado, os pacotes PS/2 (falsos, só para acordar a CPU) são ignorados.
+static VMMOUSE: AtomicBool = AtomicBool::new(false);
+/// Tamanho do pacote do mouse PS/2: 3 (normal) ou 4 (com roda).
+static MOUSE_PKT: AtomicU8 = AtomicU8::new(3);
+
+pub fn set_vmmouse(on: bool) {
+    VMMOUSE.store(on, Ordering::Relaxed);
+}
 
 // ---- Modo bruto de teclado (jogos) -------------------------------------------
 // Com o modo ligado, o teclado entrega scancodes com "apertou/soltou" em vez de
@@ -320,6 +343,10 @@ fn mouse_write(v: u8) -> bool {
 /// movimento do mouse chegasse durante o boot, esse byte era lido no lugar da
 /// configuração e gravado de volta, desligando as interrupções -> teclado e mouse
 /// mortos até reiniciar.
+fn mouse_cmd2(a: u8, b: u8) -> bool {
+    mouse_write(a) && mouse_write(b)
+}
+
 fn init_mouse() {
     ps2_cmd(0xAD); // desliga teclado
     ps2_cmd(0xA7); // desliga mouse
@@ -334,32 +361,50 @@ fn init_mouse() {
 
     ps2_cmd(0xAE); // liga teclado
     ps2_cmd(0xA8); // liga mouse
-    if !mouse_write(0xF6) || !mouse_write(0xF4) {
+    if !mouse_write(0xF6) {
         crate::serial_println!("[ps2] mouse não respondeu");
     }
+    // IntelliMouse: a sequência de taxas 200, 100, 80 liga a roda (pacotes de 4 bytes)
+    let mut pkt = 3;
+    if mouse_cmd2(0xF3, 200) && mouse_cmd2(0xF3, 100) && mouse_cmd2(0xF3, 80) && mouse_write(0xF2) {
+        if ps2_read_data() == Some(3) {
+            pkt = 4;
+        }
+    }
+    MOUSE_PKT.store(pkt, Ordering::Relaxed);
+    // 200 amostras/s e 8 contagens/mm: movimento mais fino e responsivo
+    mouse_cmd2(0xF3, 200);
+    mouse_cmd2(0xE8, 3);
+    if !mouse_write(0xF4) {
+        crate::serial_println!("[ps2] mouse não ativou");
+    }
     ps2_flush();
-    *MOUSE_PACKET.lock() = ([0; 3], 0);
+    *MOUSE_PACKET.lock() = ([0; 4], 0);
+    crate::serial_println!("[ps2] mouse {}", if pkt == 4 { "com roda" } else { "padrão" });
 }
 
-static MOUSE_PACKET: Mutex<([u8; 3], usize)> = Mutex::new(([0; 3], 0));
+static MOUSE_PACKET: Mutex<([u8; 4], usize)> = Mutex::new(([0; 4], 0));
 
 extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
     let byte = unsafe { Port::<u8>::new(0x60).read() };
+    let size = MOUSE_PKT.load(Ordering::Relaxed) as usize;
     {
         let mut st = MOUSE_PACKET.lock();
         let (ref mut pkt, ref mut idx) = *st;
         // O primeiro byte sempre tem o bit 3 ligado; se não tiver, ressincroniza.
-        // 0xFA é um ACK atrasado do comando de inicialização (também tem o bit 3 ligado,
-        // e antes desalinhava o primeiro pacote, fazendo o cursor "perder" movimento).
+        // 0xFA é um ACK atrasado do comando de inicialização.
         if *idx == 0 && (byte & 0x08 == 0 || byte == 0xFA) {
             // ignora
         } else {
             pkt[*idx] = byte;
             *idx += 1;
-            if *idx == 3 {
+            if *idx >= size {
                 *idx = 0;
                 let b0 = pkt[0];
-                if b0 & 0xC0 == 0 {
+                // Com vmmouse ligado estes pacotes são "falsos" (só acordam a CPU).
+                if !VMMOUSE.load(Ordering::Relaxed) {
+                    // Movimento de 9 bits com sinal. Antes, pacotes com estouro (bits 6/7)
+                    // eram descartados: movimentos rápidos simplesmente sumiam.
                     let mut dx = pkt[1] as i16;
                     let mut dy = pkt[2] as i16;
                     if b0 & 0x10 != 0 {
@@ -368,7 +413,14 @@ extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFr
                     if b0 & 0x20 != 0 {
                         dy -= 256;
                     }
-                    QUEUE.lock().push(Event::Mouse { dx, dy: -dy, buttons: b0 & 0x07 });
+                    if b0 & 0x40 != 0 {
+                        dx = if b0 & 0x10 != 0 { -255 } else { 255 };
+                    }
+                    if b0 & 0x80 != 0 {
+                        dy = if b0 & 0x20 != 0 { -255 } else { 255 };
+                    }
+                    let wheel = if size == 4 { (((pkt[3] & 0x0F) << 4) as i8) >> 4 } else { 0 };
+                    QUEUE.lock().push(Event::Mouse { dx, dy: -dy, buttons: b0 & 0x07, wheel });
                 }
             }
         }
