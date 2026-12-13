@@ -70,6 +70,10 @@ pub fn append(name: &str, data: &str) -> Result<usize, &'static str> {
     RAMFS.lock().append(name, data)
 }
 
+pub fn list() -> Vec<(String, usize)> {
+    RAMFS.lock().list()
+}
+
 pub fn cat(name: &str) -> Result<String, &'static str> {
     let guard = RAMFS.lock();
     match guard.read(name) {
@@ -84,22 +88,6 @@ pub fn rm(name: &str) -> Result<(), &'static str> {
     } else {
         Err("NOT FOUND")
     }
-}
-
-pub fn ls_summary() -> String {
-    let items = RAMFS.lock().list();
-    if items.is_empty() {
-        return String::from("FS EMPTY");
-    }
-    let mut out = String::new();
-    for (i, (name, size)) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str("  ");
-        }
-        out.push_str(name);
-        out.push_str(&alloc::format!(" ({}B)", size));
-    }
-    out
 }
 
 // ---- Layout em disco (NMONFS1) -------------------------------------------

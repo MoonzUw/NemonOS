@@ -6,8 +6,11 @@ extern crate alloc;
 
 mod allocator;
 mod disk;
+mod font_data;
 mod fs;
+mod gfx;
 mod interrupts;
+mod rtc;
 mod serial;
 
 use alloc::format;
@@ -15,278 +18,219 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use bootloader_api::BootInfo;
 use bootloader_api::config::BootloaderConfig;
-use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::panic::PanicInfo;
-use interrupts::KeyEvent;
+use gfx::{CHAR_H, CHAR_W, Canvas, Color, Rect, rgb};
+use interrupts::{Event, KeyEvent};
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = BootloaderConfig::new_default();
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
-fn put_pixel(buf: &mut [u8], info: FrameBufferInfo, x: usize, y: usize, rgb: [u8; 3]) {
-    if x >= info.width || y >= info.height {
-        return;
-    }
-    let offset = (y * info.stride + x) * info.bytes_per_pixel;
-    if offset + 3 <= buf.len() {
-        match info.pixel_format {
-            PixelFormat::Rgb => {
-                buf[offset] = rgb[0];
-                buf[offset + 1] = rgb[1];
-                buf[offset + 2] = rgb[2];
-            }
-            PixelFormat::Bgr => {
-                buf[offset] = rgb[2];
-                buf[offset + 1] = rgb[1];
-                buf[offset + 2] = rgb[0];
-            }
-            _ => {}
-        }
-    }
-}
-
-fn fill_rect(buf: &mut [u8], info: FrameBufferInfo, x0: usize, y0: usize, w: usize, h: usize, rgb: [u8; 3]) {
-    for y in y0..y0.saturating_add(h) {
-        for x in x0..x0.saturating_add(w) {
-            put_pixel(buf, info, x, y, rgb);
-        }
-    }
-}
-
-fn glyph_8x8(c: u8) -> [u8; 8] {
-    match c {
-        b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-b'A' | b'a' => [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
-b'B' | b'b' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
-b'C' | b'c' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
-b'D' | b'd' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
-b'E' | b'e' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x7E, 0x00],
-b'F' | b'f' => [0x7E, 0x60, 0x60, 0x78, 0x60, 0x60, 0x60, 0x00],
-b'G' | b'g' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00],
-b'H' | b'h' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
-b'I' | b'i' => [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-b'J' | b'j' => [0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, 0x00],
-b'K' | b'k' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
-b'L' | b'l' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
-b'M' | b'm' => [0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00],
-b'N' | b'n' => [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00],
-b'O' | b'o' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-b'P' | b'p' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
-b'Q' | b'q' => [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36, 0x00],
-b'R' | b'r' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
-b'S' | b's' => [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00],
-b'T' | b't' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-b'U' | b'u' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
-b'V' | b'v' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
-b'W' | b'w' => [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00],
-b'X' | b'x' => [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00],
-b'Y' | b'y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00],
-b'Z' | b'z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
-b'0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
-b'1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
-b'2' => [0x3C, 0x66, 0x06, 0x1C, 0x30, 0x60, 0x7E, 0x00],
-b'3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
-b'4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
-b'5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
-b'6' => [0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C, 0x00],
-b'7' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00],
-b'8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
-b'9' => [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
-b'>' => [0x40, 0x20, 0x10, 0x08, 0x10, 0x20, 0x40, 0x00],
-b'-' => [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
-b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00],
-b'/' => [0x00, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x00, 0x00],
-b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
-b',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x30, 0x00],
-b'!' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00],
-b'?' => [0x3C, 0x66, 0x06, 0x1C, 0x18, 0x00, 0x18, 0x00],
-b':' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00],
-b'+' => [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
-b'=' => [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00],
-b'[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
-b']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
-b'(' => [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00],
-b')' => [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00],
-b'<' => [0x08, 0x10, 0x20, 0x40, 0x20, 0x10, 0x08, 0x00],
-b';' => [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x30, 0x00],
-b'\'' => [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
-b'"' => [0x66, 0x66, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00],
-b'*' => [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00],
-b'\\' => [0x00, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x00, 0x00],
-b'|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-b'#' => [0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00],
-b'%' => [0x62, 0x66, 0x0C, 0x18, 0x30, 0x66, 0x46, 0x00],
-b'&' => [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
-b'@' => [0x3C, 0x66, 0x6E, 0x6E, 0x60, 0x62, 0x3C, 0x00],
-b'$' => [0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00],
-b'^' => [0x18, 0x3C, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00],
-b'~' => [0x00, 0x00, 0x32, 0x4C, 0x00, 0x00, 0x00, 0x00],
-b'`' => [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00],
-// Caractere desconhecido: caixa vazia (antes parecia a letra "B").
-_ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
-}
-}
-
-fn draw_char_scaled(buf: &mut [u8], info: FrameBufferInfo, ch: u8, x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
-    let glyph = glyph_8x8(ch);
-    for row in 0..8 {
-        let bits = glyph[row];
-        for col in 0..8 {
-            if (bits & (0x80 >> col)) != 0 {
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        put_pixel(buf, info, x0 + col * scale + dx, y0 + row * scale + dy, fg);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn draw_bytes_scaled(buf: &mut [u8], info: FrameBufferInfo, text: &[u8], x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
-    for (idx, &ch) in text.iter().enumerate() {
-        draw_char_scaled(buf, info, ch, x0 + idx * 8 * scale, y0, scale, fg);
-    }
-}
-
-fn draw_text_scaled(buf: &mut [u8], info: FrameBufferInfo, text: &str, x0: usize, y0: usize, scale: usize, fg: [u8; 3]) {
-    draw_bytes_scaled(buf, info, text.as_bytes(), x0, y0, scale, fg);
-}
-
-fn draw_nemonos_wallpaper(buf: &mut [u8], info: FrameBufferInfo) {
-    let w = info.width;
-    let h = info.height;
-    if w == 0 || h == 0 { return; }
-    let bpp = info.bytes_per_pixel;
-    let stride = info.stride;
-    let is_bgr = matches!(info.pixel_format, PixelFormat::Bgr);
-
-    let c1x = ((w * 64) / 100) as i64;
-    let c1y = ((h * 37) / 100) as i64;
-    let c2x = ((w * 74) / 100) as i64;
-    let c2y = ((h * 21) / 100) as i64;
-    let c3x = ((w * 43) / 100) as i64;
-    let c3y = ((h * 44) / 100) as i64;
-
-    for y in 0..h {
-        let ty = ((y * 256) / h) as u64;
-        let row_off = y * stride * bpp;
-
-        for x in 0..w {
-            let tx = ((x * 256) / w) as u64;
-
-            // Base lilás/roxo/azul suave parecido com o wallpaper do CachyOS
-            let mut r: u64 = 78 + (ty * 46) / 256 + ((256 - tx) * 18) / 256;
-            let mut g: u64 = 66 + (ty * 34) / 256 + ((256 - tx) * 14) / 256;
-            let mut b: u64 = 128 + ((256 - ty) * 28) / 256 + (tx * 22) / 256;
-
-            // Faixa âmbar/dourada suave no canto inferior esquerdo
-            if y > (h * 68) / 100 && x < (w * 54) / 100 {
-                let dy_b = ((y - (h * 68) / 100) * 256) / ((h * 32) / 100).max(1);
-                let dx_b = (((w * 54) / 100).saturating_sub(x) * 256) / ((w * 54) / 100).max(1);
-                let amt = (dy_b as u64 * dx_b as u64) / 256;
-                r = r + (amt * 125) / 256;
-                g = g + (amt * 72) / 256;
-                b = b.saturating_sub((amt * 48) / 256);
-            }
-
-            // Estrela principal brilhante com raios e halo
-            let dx1 = x as i64 - c1x;
-            let dy1 = y as i64 - c1y;
-            let d1_2 = (dx1 * dx1 + dy1 * dy1) as u64;
-            if d1_2 < 16000 {
-                let g1 = ((16000 - d1_2) * 85) / 16000;
-                r = r.saturating_add(g1);
-                g = g.saturating_add(g1);
-                b = b.saturating_add(g1);
-            }
-            if (dx1.abs() < 2 && dy1.abs() < 85) || (dy1.abs() < 2 && dx1.abs() < 160) {
-                let rx = dx1.unsigned_abs() * 100 / 160;
-                let ry = dy1.unsigned_abs() * 100 / 85;
-                let m = rx.max(ry).min(100);
-                let ray = ((100 - m) * 150) / 100;
-                r = r.saturating_add(ray);
-                g = g.saturating_add(ray);
-                b = b.saturating_add(ray);
-            }
-            if d1_2 < 180 {
-                r = 250; g = 252; b = 255;
-            }
-
-            // Segunda estrela secundária mais suave
-            let dx2 = x as i64 - c2x;
-            let dy2 = y as i64 - c2y;
-            let d2_2 = (dx2 * dx2 + dy2 * dy2) as u64;
-            if d2_2 < 5200 {
-                let g2 = ((5200 - d2_2) * 55) / 5200;
-                r = r.saturating_add(g2);
-                g = g.saturating_add(g2);
-                b = b.saturating_add(g2);
-            }
-
-            // Terceira estrela suave à esquerda
-            let dx3 = x as i64 - c3x;
-            let dy3 = y as i64 - c3y;
-            let d3_2 = (dx3 * dx3 + dy3 * dy3) as u64;
-            if d3_2 < 7500 {
-                let g3 = ((7500 - d3_2) * 48) / 7500;
-                r = r.saturating_add(g3);
-                g = g.saturating_add(g3);
-                b = b.saturating_add(g3);
-            }
-
-            let idx = row_off + x * bpp;
-            if idx + 2 < buf.len() {
-                let rb = r.min(255) as u8;
-                let gb = g.min(255) as u8;
-                let bb = b.min(255) as u8;
-                if is_bgr {
-                    buf[idx] = bb;
-                    buf[idx + 1] = gb;
-                    buf[idx + 2] = rb;
-                } else {
-                    buf[idx] = rb;
-                    buf[idx + 1] = gb;
-                    buf[idx + 2] = bb;
-                }
-            }
-        }
-    }
-}
+const VERSION: &str = "0.3.0";
 
 // ---------------------------------------------------------------------------
-// Shell
+// Tema
 // ---------------------------------------------------------------------------
 
-const COL_TEXT: [u8; 3] = [0xf8, 0xf9, 0xfa];
-const COL_OK: [u8; 3] = [0x34, 0xa8, 0x53];
-const COL_ERR: [u8; 3] = [0xea, 0x43, 0x35];
-const COL_WARN: [u8; 3] = [0xfb, 0xbc, 0x05];
-const COL_INFO: [u8; 3] = [0x4c, 0x8b, 0xf5];
+const ACCENT: Color = rgb(0x7c, 0x5c, 0xff);
+const WIN_BG: Color = rgb(0xfb, 0xfb, 0xfd);
+const TITLE_FOCUS: Color = rgb(0xec, 0xee, 0xf4);
+const TITLE_BLUR: Color = rgb(0xf6, 0xf7, 0xfa);
+const TEXT: Color = rgb(0x1f, 0x23, 0x28);
+const MUTED: Color = rgb(0x6e, 0x77, 0x81);
+const BORDER: Color = rgb(0xd8, 0xdc, 0xe4);
+const PANEL: Color = rgb(0xf3, 0xf4, 0xf8);
 
-/// Limites para o heap de 256 KiB não esgotar com o uso do shell.
-const MAX_LOGS: usize = 200;
-const MAX_HISTORY: usize = 32;
-const MAX_LINE: usize = 96;
+const T_OK: Color = rgb(0x1a, 0x7f, 0x37);
+const T_ERR: Color = rgb(0xcf, 0x22, 0x2e);
+const T_WARN: Color = rgb(0x9a, 0x67, 0x00);
+const T_INFO: Color = rgb(0x09, 0x69, 0xda);
+
+const TASKBAR_H: i32 = 48;
+const TITLE_H: i32 = 36;
+const WIN_RAD: i32 = 10;
+
+// ---------------------------------------------------------------------------
+// Apps e janelas
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum App {
+    Terminal,
+    Files,
+    Notes,
+    About,
+    Setup,
+}
+
+const APPS: [App; 5] = [App::Terminal, App::Files, App::Notes, App::About, App::Setup];
+
+impl App {
+    fn name(self) -> &'static str {
+        match self {
+            App::Terminal => "Terminal",
+            App::Files => "Arquivos",
+            App::Notes => "Notas",
+            App::About => "Sobre",
+            App::Setup => "Instalar",
+        }
+    }
+    fn subtitle(self) -> &'static str {
+        match self {
+            App::Terminal => "Linha de comando",
+            App::Files => "Seus arquivos (NMONFS1)",
+            App::Notes => "Editor de texto",
+            App::About => "Informações do sistema",
+            App::Setup => "Instalar no disco",
+        }
+    }
+    fn size(self) -> (i32, i32) {
+        match self {
+            App::Terminal => (720, 440),
+            App::Files => (680, 420),
+            App::Notes => (600, 420),
+            App::About => (460, 430),
+            App::Setup => (540, 380),
+        }
+    }
+    fn from_name(s: &str) -> Option<App> {
+        match s {
+            "terminal" | "shell" => Some(App::Terminal),
+            "arquivos" | "files" => Some(App::Files),
+            "notas" | "notes" => Some(App::Notes),
+            "sobre" | "about" | "sysinfo" => Some(App::About),
+            "instalar" | "setup" => Some(App::Setup),
+            _ => None,
+        }
+    }
+}
+
+struct Window {
+    id: u32,
+    app: App,
+    rect: Rect,
+    minimized: bool,
+    /// Retângulo antes de maximizar.
+    saved: Option<Rect>,
+}
 
 struct LogEntry {
     text: String,
-    color: [u8; 3],
+    color: Color,
 }
 
-fn push_log(logs: &mut Vec<LogEntry>, text: String, color: [u8; 3]) {
-    logs.push(LogEntry { text, color });
-    if logs.len() > MAX_LOGS {
-        let excess = logs.len() - MAX_LOGS;
-        logs.drain(..excess);
-    }
+const MAX_LOGS: usize = 300;
+const MAX_HISTORY: usize = 32;
+const MAX_LINE: usize = 120;
+const MAX_NOTE: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuItem {
+    App(App),
+    Reboot,
+    Shutdown,
 }
 
-fn report(logs: &mut Vec<LogEntry>, res: Result<(), &'static str>, ok_msg: &str, ok_color: [u8; 3]) {
-    match res {
-        Ok(()) => push_log(logs, String::from(ok_msg), ok_color),
-        Err(e) => push_log(logs, String::from(e), COL_ERR),
+const MENU_ITEMS: [MenuItem; 7] = [
+    MenuItem::App(App::Terminal),
+    MenuItem::App(App::Files),
+    MenuItem::App(App::Notes),
+    MenuItem::App(App::About),
+    MenuItem::App(App::Setup),
+    MenuItem::Reboot,
+    MenuItem::Shutdown,
+];
+
+struct Os {
+    w: i32,
+    h: i32,
+    wins: Vec<Window>, // ordem de abertura (barra de tarefas)
+    z: Vec<u32>,       // ids, de baixo para cima
+    next_id: u32,
+
+    start_open: bool,
+    start_sel: usize,
+    icon_sel: Option<usize>,
+
+    mouse_x: i32,
+    mouse_y: i32,
+    buttons: u8,
+    drag: Option<(u32, i32, i32)>,
+    last_click: (u64, i32, i32),
+
+    // Terminal
+    term_line: String,
+    term_logs: Vec<LogEntry>,
+    history: Vec<String>,
+    hist_idx: Option<usize>,
+    scroll: usize,
+
+    // Arquivos
+    file_sel: usize,
+    files_msg: String,
+
+    // Notas
+    note_name: String,
+    note_text: String,
+    note_dirty: bool,
+    note_msg: String,
+
+    // Instalador
+    setup_step: u8,
+    setup_status: String,
+
+    clock: rtc::DateTime,
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+
+fn text_w(s: &str) -> i32 {
+    s.chars().count() as i32 * CHAR_W
+}
+
+/// Corta o texto para caber em `max_px`, terminando com "...".
+fn ellipsize(s: &str, max_px: i32) -> String {
+    let max = (max_px / CHAR_W).max(0) as usize;
+    let n = s.chars().count();
+    if n <= max {
+        return String::from(s);
     }
+    if max <= 3 {
+        return s.chars().take(max).collect();
+    }
+    let mut out: String = s.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Quebra o texto em linhas de até `cols` caracteres (respeitando '\n' e espaços).
+fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(1);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let chars: Vec<char> = para.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut i = 0;
+        while i < chars.len() {
+            let end = (i + cols).min(chars.len());
+            let mut cut = end;
+            if end < chars.len() {
+                if let Some(p) = chars[i..end].iter().rposition(|&c| c == ' ') {
+                    if p > 0 {
+                        cut = i + p + 1;
+                    }
+                }
+            }
+            out.push(chars[i..cut].iter().collect());
+            i = cut;
+        }
+    }
+    out
 }
 
 fn split_first_arg(rest: &str) -> (&str, &str) {
@@ -312,423 +256,1252 @@ fn parse_u32_dec(s: &str) -> Option<u32> {
     Some(acc)
 }
 
-#[allow(dead_code)]
-const COMMANDS: &[&str] = &[
-    "help", "clear", "info", "echo", "reboot", "ls", "touch", "write", "cat", "rm", "diskread", "setup",
-    "install", "hexdump", "diskwrite", "save", "load", "menu", "icons",
-];
-
-#[allow(dead_code)]
-fn autocomplete_command(current: &str) -> Option<&'static str> {
-    let trimmed = current.trim_start();
-    if trimmed.is_empty() || trimmed.contains(' ') {
-        return None;
-    }
-    COMMANDS.iter().copied().find(|cmd| cmd.starts_with(trimmed))
+fn fmt_size(n: usize) -> String {
+    if n < 1024 { format!("{} B", n) } else { format!("{}.{} KB", n / 1024, (n % 1024) * 10 / 1024) }
 }
 
-enum ShellAction {
-    None,
-    ClearLogs,
-    OpenSetup,
-    ToggleMenu,
-    GoDesktop,
-}
-
-/// Instalação compartilhada entre o assistente (SETUP) e o comando `install`.
+/// Instalação compartilhada entre o app Instalar e o comando `install`.
 fn install_system() -> Result<usize, &'static str> {
-    fs::write("version", "0.2.0-x86_64")?;
-    fs::write("motd", "INSTALLED NEMONOS READY")?;
+    fs::write("versao.txt", "NemonOS 0.3.0 x86_64")?;
+    fs::write("leia-me.txt", "Bem-vindo ao NemonOS!\nUse o Notas para editar arquivos e Ctrl+S para salvar no disco.")?;
     disk::write_sector_ascii(63, "NEMONOS_INSTALLED_V1")?;
     fs::save_to_disk()
 }
 
-fn run_command(cmd: &str, logs: &mut Vec<LogEntry>) -> ShellAction {
-    let (name, rest) = split_first_arg(cmd);
-    let lname = name.to_ascii_lowercase();
-    match lname.as_str() {
-        "help" => push_log(
-            logs,
-            String::from("HELP CLEAR INFO ECHO REBOOT LS TOUCH WRITE CAT RM DISKREAD HEXDUMP DISKWRITE SAVE LOAD INSTALL SETUP MENU ICONS"),
-            COL_TEXT,
-        ),
-        "clear" => return ShellAction::ClearLogs,
-        "info" => push_log(logs, String::from("NEMONOS X86_64 DESKTOP + NMONFS1"), COL_INFO),
-        "echo" => push_log(logs, String::from(rest), COL_OK),
-        "reboot" => interrupts::reboot(),
-        "ls" => push_log(logs, fs::ls_summary(), COL_TEXT),
-        "touch" => {
-            let (file, _) = split_first_arg(rest);
-            report(logs, fs::touch(file), "CREATED", COL_OK);
+// ---------------------------------------------------------------------------
+// Ícones
+// ---------------------------------------------------------------------------
+
+fn draw_logo(cv: &mut Canvas, x: i32, y: i32, s: i32) {
+    cv.round_vgradient(Rect::new(x, y, s, s), s / 4, rgb(0x9b, 0x6b, 0xff), rgb(0x3b, 0x82, 0xf6));
+    let scale = (s / 18).max(1);
+    let gx = x + (s - 8 * scale) / 2;
+    let gy = y + (s - 16 * scale) / 2 + scale;
+    cv.char_scaled(gx, gy, 'N', 0xffffff, scale);
+}
+
+fn draw_icon(cv: &mut Canvas, app: App, x: i32, y: i32, s: i32) {
+    let rad = s / 4;
+    match app {
+        App::Terminal => {
+            cv.round_vgradient(Rect::new(x, y, s, s), rad, rgb(0x4a, 0x50, 0x72), rgb(0x23, 0x26, 0x3a));
+            if s >= 40 {
+                cv.text_scaled(x + (s - 32) / 2, y + (s - 32) / 2 + 1, ">_", rgb(0x7e, 0xe7, 0x87), 2);
+            } else {
+                cv.text_ex(x + (s - 16) / 2, y + (s - 16) / 2 + 1, ">_", rgb(0x7e, 0xe7, 0x87), true);
+            }
         }
-        "write" => {
-            let (file, data) = split_first_arg(rest);
-            report(logs, fs::write(file, data).map(|_| ()), "WRITTEN", COL_OK);
+        App::Files => {
+            cv.round_rect(Rect::new(x + s / 12, y + s * 3 / 16, s * 5 / 12, s / 4), s / 12, rgb(0xe0, 0x9a, 0x14));
+            cv.round_vgradient(Rect::new(x + s / 12, y + s * 5 / 16, s * 10 / 12, s * 9 / 16), s / 10, rgb(0xff, 0xd9, 0x66), rgb(0xf3, 0xae, 0x2f));
+            cv.blend(Rect::new(x + s / 12 + 2, y + s * 5 / 16 + 1, s * 10 / 12 - 4, 1), 0xffffff, 120);
         }
-        "cat" => {
-            let (file, _) = split_first_arg(rest);
-            match fs::cat(file) {
-                Ok(content) => {
-                    let clean: String = content.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-                    push_log(logs, clean, COL_TEXT);
+        App::Notes => {
+            let paper = Rect::new(x + s / 8, y + s / 16, s * 3 / 4, s * 7 / 8);
+            cv.round_rect(paper, s / 10, 0xffffff);
+            cv.round_outline(paper, s / 10, 0x000000, 50);
+            let band_h = s / 5;
+            cv.set_clip(Rect::new(paper.x, paper.y, paper.w, band_h));
+            cv.round_rect(paper, s / 10, rgb(0xff, 0xc8, 0x3d));
+            cv.reset_clip();
+            let lh = (s / 24).max(1);
+            for i in 0..3 {
+                cv.fill(Rect::new(x + s / 4, y + s * 6 / 16 + i * s * 3 / 16, s / 2, lh), rgb(0xb0, 0xb7, 0xc3));
+            }
+        }
+        App::About => {
+            let r = s / 2 - 1;
+            cv.circle(x + s / 2, y + s / 2, r, rgb(0x3b, 0x82, 0xf6));
+            cv.circle(x + s / 2, y + s / 2 - r / 3, r * 2 / 3, rgb(0x5a, 0x98, 0xf8));
+            cv.circle(x + s / 2, y + s / 2 + r / 6, r * 3 / 4, rgb(0x3b, 0x82, 0xf6));
+            let scale = if s >= 40 { 2 } else { 1 };
+            cv.char_scaled(x + (s - 8 * scale) / 2, y + (s - 16 * scale) / 2 + scale, 'i', 0xffffff, scale);
+        }
+        App::Setup => {
+            cv.round_vgradient(Rect::new(x, y, s, s), rad, rgb(0x34, 0xd3, 0x99), rgb(0x05, 0x96, 0x69));
+            let cx = x + s / 2;
+            let bw = (s / 8).max(2);
+            cv.fill(Rect::new(cx - bw / 2, y + s / 5, bw, s * 3 / 10), 0xffffff);
+            let th = (s / 5).max(3);
+            let ty = y + s / 2;
+            for row in 0..th {
+                let half = th - row;
+                cv.fill(Rect::new(cx - half, ty + row, half * 2, 1), 0xffffff);
+            }
+            cv.fill(Rect::new(x + s / 4, y + s * 3 / 4, s / 2, (s / 12).max(2)), 0xffffff);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout (compartilhado entre desenho e cliques)
+// ---------------------------------------------------------------------------
+
+const ICON_CELL_W: i32 = 96;
+const ICON_CELL_H: i32 = 90;
+
+fn desktop_icon_rect(i: usize) -> Rect {
+    Rect::new(20, 20 + i as i32 * (ICON_CELL_H + 8), ICON_CELL_W, ICON_CELL_H)
+}
+
+fn title_buttons(r: Rect) -> [Rect; 3] {
+    // [minimizar, maximizar, fechar]
+    let cy = r.y + TITLE_H / 2;
+    [
+        Rect::new(r.x + r.w - 72, cy - 10, 20, 20),
+        Rect::new(r.x + r.w - 48, cy - 10, 20, 20),
+        Rect::new(r.x + r.w - 24, cy - 10, 20, 20),
+    ]
+}
+
+fn content_rect(r: Rect) -> Rect {
+    Rect::new(r.x + 1, r.y + TITLE_H, r.w - 2, r.h - TITLE_H - 1)
+}
+
+impl Os {
+    fn taskbar_rect(&self) -> Rect {
+        Rect::new(0, self.h - TASKBAR_H, self.w, TASKBAR_H)
+    }
+    fn start_button_rect(&self) -> Rect {
+        Rect::new(8, self.h - TASKBAR_H + 6, 36, 36)
+    }
+    fn pill_rect(&self, i: usize) -> Rect {
+        Rect::new(56 + i as i32 * 168, self.h - TASKBAR_H + 6, 160, 36)
+    }
+    fn layout_rect(&self) -> Rect {
+        Rect::new(self.w - 150, self.h - TASKBAR_H + 12, 52, 24)
+    }
+    fn start_menu_rect(&self) -> Rect {
+        let h = 72 + MENU_ITEMS.len() as i32 * 42 + 14;
+        Rect::new(8, self.h - TASKBAR_H - 8 - h, 320, h)
+    }
+    fn menu_item_rect(&self, i: usize) -> Rect {
+        let m = self.start_menu_rect();
+        let extra = if i >= 5 { 10 } else { 0 };
+        Rect::new(m.x + 8, m.y + 72 + i as i32 * 42 + extra, m.w - 16, 40)
+    }
+    fn setup_button_rect(&self, r: Rect) -> Rect {
+        let c = content_rect(r);
+        Rect::new(c.x + c.w - 150, c.y + c.h - 54, 130, 36)
+    }
+    fn files_row_rect(&self, r: Rect, i: usize) -> Rect {
+        let c = content_rect(r);
+        Rect::new(c.x + 8, c.y + 40 + i as i32 * 30, c.w * 45 / 100 - 8, 28)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Estado e janelas
+// ---------------------------------------------------------------------------
+
+impl Os {
+    fn new(w: i32, h: i32) -> Self {
+        let mut os = Os {
+            w,
+            h,
+            wins: Vec::new(),
+            z: Vec::new(),
+            next_id: 1,
+            start_open: false,
+            start_sel: 0,
+            icon_sel: None,
+            mouse_x: w / 2,
+            mouse_y: h / 2,
+            buttons: 0,
+            drag: None,
+            last_click: (0, -100, -100),
+            term_line: String::new(),
+            term_logs: Vec::new(),
+            history: Vec::new(),
+            hist_idx: None,
+            scroll: 0,
+            file_sel: 0,
+            files_msg: String::new(),
+            note_name: String::from("notas.txt"),
+            note_text: String::new(),
+            note_dirty: false,
+            note_msg: String::new(),
+            setup_step: 0,
+            setup_status: String::from("Pronto para instalar no disco ATA (primary slave)."),
+            clock: rtc::now(),
+        };
+        os.log(format!("NemonOS {} - kernel Rust x86_64", VERSION), T_INFO);
+        os.log(String::from("Digite 'help' para ver os comandos."), MUTED);
+        os
+    }
+
+    fn log(&mut self, text: String, color: Color) {
+        self.term_logs.push(LogEntry { text, color });
+        if self.term_logs.len() > MAX_LOGS {
+            let excess = self.term_logs.len() - MAX_LOGS;
+            self.term_logs.drain(..excess);
+        }
+    }
+
+    fn win_index(&self, id: u32) -> Option<usize> {
+        self.wins.iter().position(|w| w.id == id)
+    }
+
+    /// Janela com foco: a mais alta que não está minimizada.
+    fn focused(&self) -> Option<usize> {
+        self.z.iter().rev().filter_map(|&id| self.win_index(id)).find(|&i| !self.wins[i].minimized)
+    }
+
+    fn focus(&mut self, id: u32) {
+        self.z.retain(|&z| z != id);
+        self.z.push(id);
+        if let Some(i) = self.win_index(id) {
+            self.wins[i].minimized = false;
+        }
+    }
+
+    fn open(&mut self, app: App) {
+        self.start_open = false;
+        if let Some(i) = self.wins.iter().position(|w| w.app == app) {
+            let id = self.wins[i].id;
+            self.focus(id);
+            return;
+        }
+        let (mut ww, mut wh) = app.size();
+        ww = ww.min(self.w - 40);
+        wh = wh.min(self.h - TASKBAR_H - 40);
+        let n = self.wins.len() as i32;
+        let x = ((self.w - ww) / 2 + n * 28 - 40).clamp(0, (self.w - ww).max(0));
+        let y = ((self.h - TASKBAR_H - wh) / 2 + n * 28 - 30).clamp(0, (self.h - TASKBAR_H - wh).max(0));
+        let id = self.next_id;
+        self.next_id += 1;
+        self.wins.push(Window {
+            id,
+            app,
+            rect: Rect::new(x, y, ww, wh),
+            minimized: false,
+            saved: None,
+        });
+        self.z.push(id);
+        if app == App::Files {
+            self.file_sel = 0;
+        }
+        serial_println!("[ui] abriu {}", app.name());
+    }
+
+    fn close(&mut self, id: u32) {
+        self.wins.retain(|w| w.id != id);
+        self.z.retain(|&z| z != id);
+        if self.drag.map(|d| d.0) == Some(id) {
+            self.drag = None;
+        }
+    }
+
+    fn toggle_maximize(&mut self, i: usize) {
+        let full = Rect::new(0, 0, self.w, self.h - TASKBAR_H);
+        let win = &mut self.wins[i];
+        match win.saved.take() {
+            Some(prev) => win.rect = prev,
+            None => {
+                win.saved = Some(win.rect);
+                win.rect = full;
+            }
+        }
+    }
+
+    fn cycle_windows(&mut self) {
+        let visible: Vec<u32> = self.z.iter().copied().filter(|&id| self.win_index(id).is_some()).collect();
+        if let Some(&bottom) = visible.first() {
+            self.focus(bottom);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desenho
+// ---------------------------------------------------------------------------
+
+impl Os {
+    fn render(&self, cv: &mut Canvas, wall: &Canvas) {
+        cv.copy_from(wall);
+        self.draw_desktop_icons(cv);
+        let focused = self.focused();
+        for &id in &self.z {
+            if let Some(i) = self.win_index(id) {
+                if !self.wins[i].minimized {
+                    self.draw_window(cv, i, Some(i) == focused);
                 }
-                Err(e) => push_log(logs, String::from(e), COL_ERR),
             }
         }
-        "rm" => {
-            let (file, _) = split_first_arg(rest);
-            report(logs, fs::rm(file), "REMOVED", COL_WARN);
+        self.draw_taskbar(cv, focused);
+        if self.start_open {
+            self.draw_start_menu(cv);
         }
-        "diskread" => {
-            let (lba_str, _) = split_first_arg(rest);
-            match parse_u32_dec(lba_str) {
-                Some(lba) => match disk::sector_preview_line(lba) {
-                    Ok(line) => push_log(logs, line, COL_OK),
-                    Err(e) => push_log(logs, String::from(e), COL_ERR),
-                },
-                None => push_log(logs, String::from("USAGE: DISKREAD <LBA>"), COL_WARN),
+    }
+
+    fn draw_desktop_icons(&self, cv: &mut Canvas) {
+        for (i, &app) in APPS.iter().enumerate() {
+            let r = desktop_icon_rect(i);
+            if self.icon_sel == Some(i) {
+                cv.round_rect_blend(r, 10, 0xffffff, 55);
+                cv.round_outline(r, 10, 0xffffff, 90);
             }
+            draw_icon(cv, app, r.x + (r.w - 48) / 2, r.y + 10, 48);
+            let label = app.name();
+            cv.text_shadow(r.x + (r.w - text_w(label)) / 2, r.y + 64, label, 0xffffff);
         }
-        "hexdump" => {
-            let (lba_str, tail) = split_first_arg(rest);
-            let offset = if tail.is_empty() { Some(0) } else { parse_u32_dec(split_first_arg(tail).0) };
-            match (parse_u32_dec(lba_str), offset) {
-                (Some(lba), Some(off)) => match disk::hexdump_line(lba, off as usize) {
-                    Ok(line) => push_log(logs, line, COL_OK),
-                    Err(e) => push_log(logs, String::from(e), COL_ERR),
-                },
-                _ => push_log(logs, String::from("USAGE: HEXDUMP <LBA> [OFFSET]"), COL_WARN),
-            }
-        }
-        "diskwrite" => {
-            let (lba_str, text) = split_first_arg(rest);
-            match parse_u32_dec(lba_str) {
-                Some(lba) => report(logs, disk::write_sector_ascii(lba, text), "DISK WRITTEN", COL_OK),
-                None => push_log(logs, String::from("USAGE: DISKWRITE <LBA> <TXT>"), COL_WARN),
-            }
-        }
-        "save" => match fs::save_to_disk() {
-            Ok(n) => push_log(logs, format!("SAVED {} FILES", n), COL_OK),
-            Err(e) => push_log(logs, String::from(e), COL_ERR),
-        },
-        "load" => match fs::load_from_disk() {
-            Ok(n) => push_log(logs, format!("LOADED {} FILES", n), COL_OK),
-            Err(e) => push_log(logs, String::from(e), COL_ERR),
-        },
-        "install" => match install_system() {
-            Ok(n) => push_log(logs, format!("INSTALLED ({} FILES) OK", n), COL_OK),
-            Err(e) => push_log(logs, String::from(e), COL_ERR),
-        },
-        "setup" => return ShellAction::OpenSetup,
-        "menu" => return ShellAction::ToggleMenu,
-        "icons" => return ShellAction::GoDesktop,
-        _ => push_log(logs, format!("UNKNOWN COMMAND: {}", name), COL_ERR),
-    }
-    ShellAction::None
-}
-
-// ---------------------------------------------------------------------------
-// Desenho da interface
-// ---------------------------------------------------------------------------
-
-fn draw_rect_outline(buf: &mut [u8], info: FrameBufferInfo, x0: usize, y0: usize, w: usize, h: usize, rgb: [u8; 3]) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    fill_rect(buf, info, x0, y0, w, 2, rgb);
-    fill_rect(buf, info, x0, y0 + h.saturating_sub(2), w, 2, rgb);
-    fill_rect(buf, info, x0, y0, 2, h, rgb);
-    fill_rect(buf, info, x0 + w.saturating_sub(2), y0, 2, h, rgb);
-}
-
-fn draw_windows_installer(buf: &mut [u8], info: FrameBufferInfo, step: u8, progress_pct: usize, status_msg: &str) {
-    let bg = [0x0f, 0x25, 0x44];
-    let win_bg = [0x1e, 0x22, 0x2b];
-    let border = [0x8c, 0x9e, 0xb5];
-    let title_bar = [0x00, 0x67, 0xc0];
-    let bar_track = [0x12, 0x15, 0x1c];
-    let bar_fill = [0x2e, 0xcc, 0x71];
-
-    fill_rect(buf, info, 0, 0, info.width, info.height, bg);
-
-    let win_w = info.width.saturating_mul(76) / 100;
-    let win_h = info.height.saturating_mul(68) / 100;
-    let win_x = info.width.saturating_sub(win_w) / 2;
-    let win_y = info.height.saturating_sub(win_h) / 2;
-    let scale = if info.height >= 900 { 3 } else { 2 };
-    let pad = 24;
-
-    fill_rect(buf, info, win_x, win_y, win_w, win_h, win_bg);
-    draw_rect_outline(buf, info, win_x, win_y, win_w, win_h, border);
-
-    let title_h = 8 * scale + 20;
-    fill_rect(buf, info, win_x + 2, win_y + 2, win_w.saturating_sub(4), title_h, title_bar);
-    draw_text_scaled(buf, info, "NEMONOS SETUP WIZARD", win_x + pad, win_y + 12, scale, [0xff, 0xff, 0xff]);
-    if win_w > pad + 40 {
-        draw_text_scaled(buf, info, "[X]", win_x + win_w.saturating_sub(pad + 24), win_y + 12, scale, [0xff, 0xff, 0xff]);
     }
 
-    let body_y = win_y + title_h + 28;
-    let step_label = match step {
-        0 => "STEP 1/3: PREPARE SYSTEM FILES",
-        1 => "STEP 2/3: WRITE LBA63 + NMONFS1",
-        _ => "STEP 3/3: INSTALLATION COMPLETE",
-    };
-    draw_text_scaled(buf, info, step_label, win_x + pad, body_y, scale, [0x4c, 0x8b, 0xf5]);
-    draw_text_scaled(buf, info, status_msg, win_x + pad, body_y + 8 * scale + 16, scale, [0xf8, 0xf9, 0xfa]);
+    fn draw_window(&self, cv: &mut Canvas, i: usize, focused: bool) {
+        let win = &self.wins[i];
+        let r = win.rect;
+        let rad = if win.saved.is_some() { 0 } else { WIN_RAD };
+        cv.shadow(r, rad, if focused { 16 } else { 8 });
+        let corner_l = cv.save_rect(Rect::new(r.x, r.y + r.h - rad, rad, rad));
+        let corner_r = cv.save_rect(Rect::new(r.x + r.w - rad, r.y + r.h - rad, rad, rad));
+        cv.round_rect(r, rad, WIN_BG);
 
-    let bar_x = win_x + pad;
-    let bar_y = win_y + win_h.saturating_sub(8 * scale + 96);
-    let bar_w = win_w.saturating_sub(pad * 2);
-    let bar_h = 28;
-    fill_rect(buf, info, bar_x, bar_y, bar_w, bar_h, bar_track);
-    draw_rect_outline(buf, info, bar_x, bar_y, bar_w, bar_h, border);
-
-    let clamped = progress_pct.min(100);
-    let inner_w = bar_w.saturating_sub(4);
-    let fill_w = inner_w.saturating_mul(clamped) / 100;
-    if fill_w > 0 {
-        fill_rect(buf, info, bar_x + 2, bar_y + 2, fill_w, bar_h.saturating_sub(4), bar_fill);
-    }
-
-    let hint = if step >= 2 { "ENTER: RETURN TO SHELL" } else { "ENTER: INSTALL NMONFS1" };
-    // Antes o texto ficava em coordenada fixa (36, 360), fora da janela em várias resoluções.
-    draw_text_scaled(buf, info, hint, win_x + pad, bar_y + bar_h + 16, 2, [0xfb, 0xbc, 0x05]);
-}
-
-fn draw_taskbar(buf: &mut [u8], info: FrameBufferInfo, active_app: &str, ticks: u64) {
-    let scale = 2;
-    let bar_h = 8 * scale + 16;
-    let y0 = info.height.saturating_sub(bar_h);
-    let bar_bg = [0x18, 0x1c, 0x24];
-    let top_line = [0x3a, 0x45, 0x56];
-    let start_bg = [0x00, 0x67, 0xc0];
-    let pill_bg = [0x26, 0x2d, 0x3a];
-
-    fill_rect(buf, info, 0, y0, info.width, bar_h, bar_bg);
-    fill_rect(buf, info, 0, y0, info.width, 2, top_line);
-
-    let btn_w = 10 * 8 * scale + 16;
-    fill_rect(buf, info, 8, y0 + 4, btn_w, bar_h.saturating_sub(8), start_bg);
-    draw_text_scaled(buf, info, "NEMONOS", 16, y0 + 8, scale, [0xff, 0xff, 0xff]);
-
-    let app_x = 16 + btn_w + 12;
-    let app_w = 18 * 8 * scale + 16;
-    fill_rect(buf, info, app_x, y0 + 4, app_w, bar_h.saturating_sub(8), pill_bg);
-    draw_text_scaled(buf, info, active_app, app_x + 8, y0 + 8, scale, [0x4c, 0x8b, 0xf5]);
-
-    // Antes o laço que gera os dígitos estava dentro do `if ticks == 0`,
-    // então o contador nunca passava de "T:".
-    let clk = format!("T:{}", ticks);
-    let right_x = info.width.saturating_sub(clk.len() * 8 * scale + 16);
-    draw_text_scaled(buf, info, &clk, right_x, y0 + 8, scale, [0x34, 0xa8, 0x53]);
-}
-
-fn draw_sys_window(buf: &mut [u8], info: FrameBufferInfo, ticks: u64) {
-    let win_bg = [0x1c, 0x22, 0x2d];
-    let border = [0x6c, 0x82, 0x9e];
-    let title_bar = [0x24, 0x58, 0x99];
-    let bar_h = 40;
-    let usable_h = info.height.saturating_sub(bar_h);
-    draw_nemonos_wallpaper(buf, info);
-
-    let win_w = info.width.saturating_mul(72) / 100;
-    let win_h = usable_h.saturating_mul(72) / 100;
-    let win_x = info.width.saturating_sub(win_w) / 2;
-    let win_y = usable_h.saturating_sub(win_h) / 2;
-    let scale = if info.height >= 900 { 3 } else { 2 };
-    let pad = 24;
-
-    fill_rect(buf, info, win_x, win_y, win_w, win_h, win_bg);
-    draw_rect_outline(buf, info, win_x, win_y, win_w, win_h, border);
-    let title_h = 8 * scale + 18;
-    fill_rect(buf, info, win_x + 2, win_y + 2, win_w.saturating_sub(4), title_h, title_bar);
-    draw_text_scaled(buf, info, "NEMONOS SYSTEM MONITOR", win_x + pad, win_y + 10, scale, [0xff, 0xff, 0xff]);
-
-    let y1 = win_y + title_h + 24;
-    let row = 8 * scale + 14;
-    draw_text_scaled(buf, info, "ARCH: X86_64   FS: NMONFS1 (LBA 64+)", win_x + pad, y1, scale, [0x4c, 0x8b, 0xf5]);
-    draw_text_scaled(buf, info, "DISK: ATA PIO LBA28 (0x1F0..0x1F7)", win_x + pad, y1 + row, scale, [0x34, 0xa8, 0x53]);
-    // A janela antigamente anunciava F1/F2/F3, que não são tratadas em lugar nenhum.
-    draw_text_scaled(buf, info, "ESC: DESKTOP   TAB: MENU", win_x + pad, y1 + row * 2, scale, [0xfb, 0xbc, 0x05]);
-    let _ = ticks;
-}
-
-fn draw_shell_window(buf: &mut [u8], info: FrameBufferInfo, bar_h: usize, line: &str, logs: &[LogEntry], scroll_offset: usize) {
-    let win_bg = [0x0c, 0x10, 0x18];
-    let border = [0x6c, 0x82, 0x9e];
-    let title_bar = [0x1f, 0x7a, 0x3f];
-    let scale = 2;
-    let cw = 8 * scale; // largura de uma célula de caractere
-    let line_h = 8 * scale + 6;
-    let pad = 12;
-
-    let usable_h = info.height.saturating_sub(bar_h);
-    let win_x = 40;
-    let win_y = 24;
-    let win_w = info.width.saturating_sub(win_x * 2);
-    let win_h = usable_h.saturating_sub(win_y + 16);
-    if win_w < cw * 8 || win_h < line_h * 6 {
-        return;
-    }
-
-    fill_rect(buf, info, win_x, win_y, win_w, win_h, win_bg);
-    draw_rect_outline(buf, info, win_x, win_y, win_w, win_h, border);
-    let title_h = 8 * scale + 14;
-    fill_rect(buf, info, win_x + 2, win_y + 2, win_w - 4, title_h, title_bar);
-    draw_text_scaled(buf, info, "NEMONOS SHELL  ESC:DESKTOP TAB:MENU PGUP/PGDN:SCROLL", win_x + pad, win_y + 9, scale, [0xff, 0xff, 0xff]);
-
-    let inner_x = win_x + pad;
-    let max_cols = ((win_w - pad * 2) / cw).max(1);
-    let body_top = win_y + title_h + 12;
-    let prompt_y = win_y + win_h - line_h - 10;
-    fill_rect(buf, info, win_x + 2, prompt_y - 6, win_w - 4, 2, border);
-
-    // Quebra cada entrada em linhas visuais de até `max_cols` caracteres.
-    let mut vlines: Vec<(&[u8], [u8; 3])> = Vec::new();
-    for entry in logs {
-        let bytes = entry.text.as_bytes();
-        if bytes.is_empty() {
-            vlines.push((bytes, entry.color));
+        // barra de título
+        cv.set_clip(Rect::new(r.x, r.y, r.w, TITLE_H));
+        cv.round_rect(r, rad, if focused { TITLE_FOCUS } else { TITLE_BLUR });
+        cv.reset_clip();
+        cv.hline(r.x, r.y + TITLE_H - 1, r.w, BORDER);
+        draw_icon(cv, win.app, r.x + 10, r.y + 9, 18);
+        let title = if win.app == App::Notes {
+            format!("Notas - {}{}", self.note_name, if self.note_dirty { " *" } else { "" })
         } else {
-            for chunk in bytes.chunks(max_cols) {
-                vlines.push((chunk, entry.color));
+            String::from(win.app.name())
+        };
+        let title = ellipsize(&title, r.w - 120);
+        cv.text_bold(r.x + 36, r.y + (TITLE_H - CHAR_H) / 2, &title, if focused { TEXT } else { MUTED });
+
+        let [bmin, bmax, bclose] = title_buttons(r);
+        let (cmin, cmax, cclose) = if focused {
+            (rgb(0xfe, 0xbc, 0x2e), rgb(0x28, 0xc8, 0x40), rgb(0xff, 0x5f, 0x57))
+        } else {
+            (rgb(0xd0, 0xd3, 0xd9), rgb(0xd0, 0xd3, 0xd9), rgb(0xd0, 0xd3, 0xd9))
+        };
+        let center = |b: Rect| (b.x + b.w / 2, b.y + b.h / 2);
+        let (x, y) = center(bmin);
+        cv.circle(x, y, 7, cmin);
+        cv.hline(x - 3, y, 7, rgb(0x8a, 0x5a, 0x10));
+        let (x, y) = center(bmax);
+        cv.circle(x, y, 7, cmax);
+        cv.round_outline(Rect::new(x - 3, y - 3, 7, 7), 1, rgb(0x0b, 0x5b, 0x1f), 255);
+        let (x, y) = center(bclose);
+        cv.circle(x, y, 7, cclose);
+        for d in -3..=3 {
+            cv.put(x + d, y + d, rgb(0x8c, 0x1a, 0x14));
+            cv.put(x + d, y - d, rgb(0x8c, 0x1a, 0x14));
+        }
+
+        let c = content_rect(r);
+        cv.set_clip(c);
+        match win.app {
+            App::Terminal => self.draw_terminal(cv, c, focused),
+            App::Files => self.draw_files(cv, r),
+            App::Notes => self.draw_notes(cv, c, focused),
+            App::About => self.draw_about(cv, c),
+            App::Setup => self.draw_setup(cv, r),
+        }
+        cv.reset_clip();
+        if rad > 0 {
+            cv.restore_bottom_corners(r, rad, &corner_l, &corner_r);
+        }
+        cv.round_outline(r, rad.max(1), 0x000000, if focused { 60 } else { 35 });
+    }
+
+    fn draw_terminal(&self, cv: &mut Canvas, c: Rect, focused: bool) {
+        cv.fill(c, 0xffffff);
+        let pad = 12;
+        let line_h = CHAR_H + 2;
+        let cols = ((c.w - pad * 2) / CHAR_W).max(1) as usize;
+
+        let mut lines: Vec<(String, Color)> = Vec::new();
+        for e in &self.term_logs {
+            for l in wrap(&e.text, cols) {
+                lines.push((l, e.color));
+            }
+        }
+        let prompt = "nemon@nemonos:~$ ";
+        let input = format!("{}{}", prompt, self.term_line);
+        let input_lines = wrap(&input, cols);
+
+        let rows = ((c.h - pad * 2) / line_h).max(1) as usize;
+        let out_rows = rows.saturating_sub(input_lines.len()).max(1);
+        let max_off = lines.len().saturating_sub(out_rows);
+        let off = self.scroll.min(max_off);
+        let end = lines.len() - off;
+        let start = end.saturating_sub(out_rows);
+        let mut y = c.y + pad;
+        for (l, col) in &lines[start..end] {
+            cv.text(c.x + pad, y, l, *col);
+            y += line_h;
+        }
+        // linha de comando: "nemon@nemonos" verde, ":~" azul, resto escuro
+        for (n, l) in input_lines.iter().enumerate() {
+            let x = c.x + pad;
+            if n == 0 && l.starts_with(prompt) {
+                let mut cx = x;
+                cx += cv.text_bold(cx, y, "nemon@nemonos", T_OK);
+                cx += cv.text(cx, y, ":", TEXT);
+                cx += cv.text_bold(cx, y, "~", T_INFO);
+                cx += cv.text(cx, y, "$ ", TEXT);
+                cv.text(cx, y, &l[prompt.len()..], TEXT);
+            } else {
+                cv.text(x, y, l, TEXT);
+            }
+            if n + 1 == input_lines.len() && focused {
+                let cx = x + text_w(l);
+                cv.fill(Rect::new(cx, y + 1, CHAR_W, CHAR_H - 2), ACCENT);
+            }
+            y += line_h;
+        }
+        if off > 0 {
+            let t = format!("rolagem: -{}", off);
+            cv.text(c.x + c.w - pad - text_w(&t), c.y + 6, &t, MUTED);
+        }
+    }
+
+    fn draw_files(&self, cv: &mut Canvas, r: Rect) {
+        let c = content_rect(r);
+        cv.fill(c, WIN_BG);
+        let files = fs::list();
+        let list_w = c.w * 45 / 100;
+        // cabeçalho
+        cv.text_bold(c.x + 16, c.y + 12, "Nome", MUTED);
+        cv.text_bold(c.x + list_w - 70, c.y + 12, "Tamanho", MUTED);
+        cv.hline(c.x + 8, c.y + 34, list_w - 8, BORDER);
+        if files.is_empty() {
+            cv.text(c.x + 16, c.y + 48, "Nenhum arquivo ainda.", MUTED);
+            cv.text(c.x + 16, c.y + 68, "Crie um no Notas.", MUTED);
+        }
+        let sel = self.file_sel.min(files.len().saturating_sub(1));
+        let max_rows = ((c.h - 40 - 40) / 30).max(1) as usize;
+        let first = if sel >= max_rows { sel + 1 - max_rows } else { 0 };
+        for (vis, (i, (name, size))) in files.iter().enumerate().skip(first).take(max_rows).enumerate() {
+            let row = self.files_row_rect(r, vis);
+            if i == sel {
+                cv.round_rect_blend(row, 6, ACCENT, 45);
+            }
+            // ícone de documento
+            let ix = row.x + 8;
+            let iy = row.y + 5;
+            cv.round_rect(Rect::new(ix, iy, 14, 18), 2, 0xffffff);
+            cv.round_outline(Rect::new(ix, iy, 14, 18), 2, MUTED, 160);
+            cv.hline(ix + 3, iy + 6, 8, BORDER);
+            cv.hline(ix + 3, iy + 9, 8, BORDER);
+            cv.hline(ix + 3, iy + 12, 6, BORDER);
+            let size_s = fmt_size(*size);
+            cv.text(row.x + 30, row.y + 6, &ellipsize(name, row.w - 40 - text_w(&size_s)), TEXT);
+            cv.text(row.x + row.w - 8 - text_w(&size_s), row.y + 6, &size_s, MUTED);
+        }
+
+        // pré-visualização
+        let pv = Rect::new(c.x + list_w + 8, c.y + 8, c.w - list_w - 16, c.h - 56);
+        cv.round_rect(pv, 8, PANEL);
+        if let Some((name, _)) = files.get(sel) {
+            cv.text_bold(pv.x + 12, pv.y + 10, &ellipsize(name, pv.w - 24), TEXT);
+            let content = fs::cat(name).unwrap_or_default();
+            let cols = ((pv.w - 24) / CHAR_W).max(1) as usize;
+            let rows = ((pv.h - 44) / (CHAR_H + 2)).max(0) as usize;
+            for (n, l) in wrap(&content, cols).iter().take(rows).enumerate() {
+                cv.text(pv.x + 12, pv.y + 36 + n as i32 * (CHAR_H + 2), l, rgb(0x40, 0x46, 0x50));
+            }
+        } else {
+            cv.text(pv.x + 12, pv.y + 10, "Pré-visualização", MUTED);
+        }
+
+        // rodapé
+        let fy = c.y + c.h - 40;
+        cv.hline(c.x, fy, c.w, BORDER);
+        let hint = if self.files_msg.is_empty() {
+            "Enter: abrir no Notas  Del: apagar  S: salvar no disco  L: carregar"
+        } else {
+            &self.files_msg
+        };
+        cv.text(c.x + 14, fy + 12, &ellipsize(hint, c.w - 28), MUTED);
+    }
+
+    fn draw_notes(&self, cv: &mut Canvas, c: Rect, focused: bool) {
+        cv.fill(c, 0xffffff);
+        let bar = Rect::new(c.x, c.y, c.w, 34);
+        cv.fill(bar, PANEL);
+        cv.hline(c.x, c.y + 34, c.w, BORDER);
+        let status = if !self.note_msg.is_empty() {
+            self.note_msg.clone()
+        } else if self.note_dirty {
+            String::from("não salvo")
+        } else {
+            String::from("salvo")
+        };
+        let mut x = c.x + 12;
+        x += cv.text_bold(x, c.y + 9, &self.note_name, TEXT);
+        cv.text(x + 12, c.y + 9, &status, if self.note_dirty { T_WARN } else { MUTED });
+        let hint = "Ctrl+S salvar";
+        cv.text(c.x + c.w - 12 - text_w(hint), c.y + 9, hint, MUTED);
+
+        let pad = 14;
+        let line_h = CHAR_H + 3;
+        let area = Rect::new(c.x + pad, c.y + 34 + pad, c.w - pad * 2, c.h - 34 - pad * 2);
+        let cols = (area.w / CHAR_W).max(1) as usize;
+        let lines = wrap(&self.note_text, cols);
+        let rows = (area.h / line_h).max(1) as usize;
+        let start = lines.len().saturating_sub(rows);
+        let mut y = area.y;
+        for l in &lines[start..] {
+            cv.text(area.x, y, l, TEXT);
+            y += line_h;
+        }
+        if self.note_text.is_empty() {
+            cv.text(area.x, area.y, "Comece a digitar...", rgb(0xb0, 0xb6, 0xbf));
+        }
+        if focused {
+            let last = lines.last().map(|s| s.as_str()).unwrap_or("");
+            let cx = if self.note_text.is_empty() { area.x } else { area.x + text_w(last) };
+            let cy = area.y + (lines.len().saturating_sub(start).max(1) as i32 - 1) * line_h;
+            cv.fill(Rect::new(cx, cy, 2, CHAR_H), ACCENT);
+        }
+    }
+
+    fn draw_about(&self, cv: &mut Canvas, c: Rect) {
+        cv.fill(c, WIN_BG);
+        let cx = c.x + c.w / 2;
+        draw_logo(cv, cx - 32, c.y + 22, 64);
+        cv.text_scaled(cx - text_w("NemonOS"), c.y + 96, "NemonOS", TEXT, 2);
+        let v = format!("Versão {}", VERSION);
+        cv.text(cx - text_w(&v) / 2, c.y + 134, &v, MUTED);
+
+        let up = interrupts::ticks() / interrupts::TICK_HZ;
+        let t = self.clock;
+        let rows = [
+            ("Kernel", String::from("Rust no_std, x86_64")),
+            ("Tela", format!("{} x {}", self.w, self.h)),
+            ("Memória", format!("{} KB de {} MB em uso", allocator::used() / 1024, allocator::HEAP_SIZE / (1024 * 1024))),
+            ("Ligado há", format!("{:02}:{:02}:{:02}", up / 3600, (up / 60) % 60, up % 60)),
+            ("Data", format!("{:02}/{:02}/{} {:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute)),
+            ("Teclado", String::from(if interrupts::layout_is_abnt2() { "ABNT2 (Brasil)" } else { "US" })),
+            ("Disco", String::from("NMONFS1 em ATA primary slave")),
+        ];
+        let box_r = Rect::new(c.x + 24, c.y + 164, c.w - 48, rows.len() as i32 * 26 + 16);
+        cv.round_rect(box_r, 8, PANEL);
+        for (n, (k, val)) in rows.iter().enumerate() {
+            let y = box_r.y + 10 + n as i32 * 26;
+            cv.text(box_r.x + 14, y, k, MUTED);
+            cv.text(box_r.x + 120, y, &ellipsize(val, box_r.w - 134), TEXT);
+        }
+    }
+
+    fn draw_setup(&self, cv: &mut Canvas, r: Rect) {
+        let c = content_rect(r);
+        cv.fill(c, WIN_BG);
+        draw_icon(cv, App::Setup, c.x + 24, c.y + 22, 48);
+        cv.text_bold(c.x + 88, c.y + 26, "Instalar o NemonOS", TEXT);
+        cv.text(c.x + 88, c.y + 48, "Grava o sistema de arquivos NMONFS1 no disco.", MUTED);
+
+        let steps = ["Preparar arquivos do sistema", "Gravar LBA 63 e a tabela NMONFS1", "Concluir"];
+        let done = match self.setup_step {
+            0 => 0,
+            1 => 1,
+            _ => 3,
+        };
+        for (n, s) in steps.iter().enumerate() {
+            let y = c.y + 96 + n as i32 * 30;
+            let (cx, cy) = (c.x + 36, y + 8);
+            if n < done {
+                cv.circle(cx, cy, 8, T_OK);
+                // marca de "ok"
+                for d in 0..3 {
+                    cv.put(cx - 4 + d, cy + d - 1, 0xffffff);
+                    cv.put(cx - 4 + d, cy + d, 0xffffff);
+                }
+                for d in 0..5 {
+                    cv.put(cx - 1 + d, cy + 1 - d, 0xffffff);
+                    cv.put(cx - 1 + d, cy + 2 - d, 0xffffff);
+                }
+            } else {
+                cv.circle(cx, cy, 8, BORDER);
+                cv.circle(cx, cy, 6, WIN_BG);
+            }
+            cv.text(c.x + 56, y, s, if n < done { TEXT } else { MUTED });
+        }
+
+        let pct = match self.setup_step {
+            0 => 0,
+            1 => 50,
+            _ => 100,
+        };
+        let bar = Rect::new(c.x + 24, c.y + 196, c.w - 48, 10);
+        cv.round_rect(bar, 5, rgb(0xe3, 0xe6, 0xec));
+        let fw = (bar.w * pct / 100).max(if pct > 0 { 10 } else { 0 });
+        if fw > 0 {
+            cv.round_rect(Rect::new(bar.x, bar.y, fw, bar.h), 5, ACCENT);
+        }
+        let failed = self.setup_status.starts_with("Erro");
+        cv.text(c.x + 24, c.y + 216, &ellipsize(&self.setup_status, c.w - 48), if failed { T_ERR } else { MUTED });
+
+        let b = self.setup_button_rect(r);
+        cv.round_rect(b, 8, ACCENT);
+        let label = if self.setup_step >= 2 { "Concluir" } else if failed { "Tentar de novo" } else { "Instalar" };
+        let label = ellipsize(label, b.w - 12);
+        cv.text_bold(b.x + (b.w - text_w(&label)) / 2, b.y + (b.h - CHAR_H) / 2, &label, 0xffffff);
+    }
+
+    fn draw_taskbar(&self, cv: &mut Canvas, focused: Option<usize>) {
+        let tb = self.taskbar_rect();
+        cv.blend(tb, rgb(0x14, 0x12, 0x22), 200);
+        cv.blend(Rect::new(tb.x, tb.y, tb.w, 1), 0xffffff, 30);
+
+        let sb = self.start_button_rect();
+        if self.start_open {
+            cv.round_rect_blend(sb.clone_grow(2), 8, 0xffffff, 40);
+        }
+        draw_logo(cv, sb.x + 4, sb.y + 4, 28);
+
+        for (i, win) in self.wins.iter().enumerate() {
+            let p = self.pill_rect(i);
+            if p.x + p.w > self.layout_rect().x - 8 {
+                break;
+            }
+            let is_focus = Some(i) == focused;
+            if is_focus {
+                cv.round_rect_blend(p, 8, 0xffffff, 38);
+            } else {
+                cv.round_rect_blend(p, 8, 0xffffff, 14);
+            }
+            draw_icon(cv, win.app, p.x + 8, p.y + 8, 20);
+            let col = if win.minimized { rgb(0xb8, 0xb4, 0xcc) } else { 0xffffff };
+            cv.text(p.x + 36, p.y + 10, &ellipsize(win.app.name(), p.w - 44), col);
+            let (uw, uc) = if is_focus { (28, ACCENT) } else { (10, rgb(0x9a, 0x96, 0xb0)) };
+            cv.round_rect(Rect::new(p.x + (p.w - uw) / 2, p.y + p.h - 4, uw, 3), 1, uc);
+        }
+
+        // indicador de teclado (clique para alternar)
+        let lr = self.layout_rect();
+        cv.round_rect_blend(lr, 6, 0xffffff, 24);
+        let lt = if interrupts::layout_is_abnt2() { "ABNT2" } else { " US" };
+        cv.text(lr.x + (lr.w - text_w(lt)) / 2, lr.y + 4, lt, 0xffffff);
+
+        // relógio
+        let t = self.clock;
+        let time = format!("{:02}:{:02}", t.hour, t.minute);
+        let date = format!("{:02}/{:02}/{}", t.day, t.month, t.year);
+        let rx = self.w - 14;
+        cv.text_bold(rx - text_w(&time), tb.y + 6, &time, 0xffffff);
+        cv.text(rx - text_w(&date), tb.y + 25, &date, rgb(0xd0, 0xcc, 0xe0));
+    }
+
+    fn draw_start_menu(&self, cv: &mut Canvas) {
+        let m = self.start_menu_rect();
+        cv.shadow(m, 12, 18);
+        cv.round_rect(m, 12, rgb(0xf8, 0xf8, 0xfc));
+        cv.round_outline(m, 12, 0x000000, 40);
+        draw_logo(cv, m.x + 16, m.y + 16, 40);
+        cv.text_bold(m.x + 68, m.y + 18, "NemonOS", TEXT);
+        cv.text(m.x + 68, m.y + 38, "Kernel Rust x86_64", MUTED);
+        cv.hline(m.x + 12, m.y + 66, m.w - 24, BORDER);
+
+        for (i, item) in MENU_ITEMS.iter().enumerate() {
+            let r = self.menu_item_rect(i);
+            if i == 5 {
+                cv.hline(m.x + 12, r.y - 6, m.w - 24, BORDER);
+            }
+            if i == self.start_sel {
+                cv.round_rect_blend(r, 8, ACCENT, 40);
+            }
+            match item {
+                MenuItem::App(app) => {
+                    draw_icon(cv, *app, r.x + 8, r.y + 6, 28);
+                    cv.text_bold(r.x + 46, r.y + 3, app.name(), TEXT);
+                    cv.text(r.x + 46, r.y + 20, app.subtitle(), MUTED);
+                }
+                MenuItem::Reboot => {
+                    cv.circle(r.x + 22, r.y + 20, 13, rgb(0xe9, 0xeb, 0xf0));
+                    cv.text_bold(r.x + 18, r.y + 12, "R", MUTED);
+                    cv.text(r.x + 46, r.y + 12, "Reiniciar", TEXT);
+                }
+                MenuItem::Shutdown => {
+                    cv.circle(r.x + 22, r.y + 20, 13, rgb(0xfd, 0xe2, 0xe1));
+                    cv.circle(r.x + 22, r.y + 21, 7, T_ERR);
+                    cv.circle(r.x + 22, r.y + 21, 5, rgb(0xfd, 0xe2, 0xe1));
+                    cv.fill(Rect::new(r.x + 21, r.y + 12, 3, 8), T_ERR);
+                    cv.text(r.x + 46, r.y + 12, "Desligar", TEXT);
+                }
+            }
+        }
+    }
+}
+
+trait Grow {
+    fn clone_grow(&self, n: i32) -> Rect;
+}
+impl Grow for Rect {
+    fn clone_grow(&self, n: i32) -> Rect {
+        Rect::new(self.x - n, self.y - n, self.w + n * 2, self.h + n * 2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal: comandos
+// ---------------------------------------------------------------------------
+
+enum ShellAction {
+    None,
+    Clear,
+    Open(App),
+}
+
+impl Os {
+    fn report(&mut self, res: Result<(), &'static str>, ok: &str) {
+        match res {
+            Ok(()) => self.log(String::from(ok), T_OK),
+            Err(e) => self.log(format!("erro: {}", e), T_ERR),
+        }
+    }
+
+    fn run_command(&mut self, cmd: &str) -> ShellAction {
+        let (name, rest) = split_first_arg(cmd);
+        let lname = name.to_ascii_lowercase();
+        match lname.as_str() {
+            "help" | "ajuda" => {
+                self.log(String::from("Arquivos: ls  cat <arq>  touch <arq>  write <arq> <texto>  rm <arq>"), TEXT);
+                self.log(String::from("Disco:    save  load  install  diskread <lba>  hexdump <lba> [off]  diskwrite <lba> <txt>"), TEXT);
+                self.log(String::from("Sistema:  abrir <app>  data  teclado [abnt2|us]  info  echo  clear  reboot  desligar"), TEXT);
+                self.log(String::from("Apps:     terminal  arquivos  notas  sobre  instalar"), MUTED);
+            }
+            "clear" | "limpar" => return ShellAction::Clear,
+            "info" => self.log(format!("NemonOS {} - x86_64, {}x{}, NMONFS1", VERSION, self.w, self.h), T_INFO),
+            "echo" => self.log(String::from(rest), TEXT),
+            "reboot" | "reiniciar" => interrupts::reboot(),
+            "desligar" | "shutdown" | "poweroff" => interrupts::shutdown(),
+            "data" | "date" => {
+                let t = rtc::now();
+                self.log(format!("{:02}/{:02}/{} {:02}:{:02}:{:02}", t.day, t.month, t.year, t.hour, t.minute, t.second), TEXT);
+            }
+            "teclado" | "layout" => {
+                let (arg, _) = split_first_arg(rest);
+                match arg.to_ascii_lowercase().as_str() {
+                    "abnt2" | "br" => interrupts::set_layout_abnt2(true),
+                    "us" => interrupts::set_layout_abnt2(false),
+                    "" => {}
+                    _ => {
+                        self.log(String::from("uso: teclado [abnt2|us]"), T_WARN);
+                        return ShellAction::None;
+                    }
+                }
+                let cur = if interrupts::layout_is_abnt2() { "ABNT2" } else { "US" };
+                self.log(format!("teclado: {}", cur), T_OK);
+            }
+            "abrir" | "open" => {
+                let (arg, _) = split_first_arg(rest);
+                match App::from_name(&arg.to_ascii_lowercase()) {
+                    Some(app) => return ShellAction::Open(app),
+                    None => self.log(String::from("uso: abrir terminal|arquivos|notas|sobre|instalar"), T_WARN),
+                }
+            }
+            "setup" | "instalar" => return ShellAction::Open(App::Setup),
+            "ls" => {
+                let files = fs::list();
+                if files.is_empty() {
+                    self.log(String::from("(vazio)"), MUTED);
+                }
+                for (n, s) in files {
+                    self.log(format!("{:<24} {}", n, fmt_size(s)), TEXT);
+                }
+            }
+            "touch" => {
+                let (file, _) = split_first_arg(rest);
+                let r = fs::touch(file);
+                self.report(r, "criado");
+            }
+            "write" => {
+                let (file, data) = split_first_arg(rest);
+                let r = fs::write(file, data).map(|_| ());
+                self.report(r, "gravado");
+            }
+            "cat" => {
+                let (file, _) = split_first_arg(rest);
+                match fs::cat(file) {
+                    Ok(content) => {
+                        for l in content.split('\n') {
+                            self.log(String::from(l), TEXT);
+                        }
+                    }
+                    Err(e) => self.log(format!("erro: {}", e), T_ERR),
+                }
+            }
+            "rm" => {
+                let (file, _) = split_first_arg(rest);
+                let r = fs::rm(file);
+                self.report(r, "removido");
+            }
+            "diskread" => match parse_u32_dec(split_first_arg(rest).0) {
+                Some(lba) => match disk::sector_preview_line(lba) {
+                    Ok(line) => self.log(line, T_OK),
+                    Err(e) => self.log(format!("erro: {}", e), T_ERR),
+                },
+                None => self.log(String::from("uso: diskread <lba>"), T_WARN),
+            },
+            "hexdump" => {
+                let (lba_s, tail) = split_first_arg(rest);
+                let off = if tail.is_empty() { Some(0) } else { parse_u32_dec(split_first_arg(tail).0) };
+                match (parse_u32_dec(lba_s), off) {
+                    (Some(lba), Some(off)) => match disk::hexdump_line(lba, off as usize) {
+                        Ok(line) => self.log(line, T_OK),
+                        Err(e) => self.log(format!("erro: {}", e), T_ERR),
+                    },
+                    _ => self.log(String::from("uso: hexdump <lba> [offset]"), T_WARN),
+                }
+            }
+            "diskwrite" => {
+                let (lba_s, text) = split_first_arg(rest);
+                match parse_u32_dec(lba_s) {
+                    Some(lba) => {
+                        let r = disk::write_sector_ascii(lba, text);
+                        self.report(r, "setor gravado");
+                    }
+                    None => self.log(String::from("uso: diskwrite <lba> <texto>"), T_WARN),
+                }
+            }
+            "save" | "salvar" => match fs::save_to_disk() {
+                Ok(n) => self.log(format!("{} arquivo(s) salvos no disco", n), T_OK),
+                Err(e) => self.log(format!("erro: {}", e), T_ERR),
+            },
+            "load" | "carregar" => match fs::load_from_disk() {
+                Ok(n) => self.log(format!("{} arquivo(s) carregados do disco", n), T_OK),
+                Err(e) => self.log(format!("erro: {}", e), T_ERR),
+            },
+            "install" => match install_system() {
+                Ok(n) => {
+                    self.setup_step = 2;
+                    self.log(format!("instalado ({} arquivos)", n), T_OK);
+                }
+                Err(e) => self.log(format!("erro: {}", e), T_ERR),
+            },
+            _ => self.log(format!("comando desconhecido: {} (digite help)", name), T_ERR),
+        }
+        ShellAction::None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrada
+// ---------------------------------------------------------------------------
+
+impl Os {
+    fn activate_menu_item(&mut self, i: usize) {
+        self.start_open = false;
+        match MENU_ITEMS[i] {
+            MenuItem::App(app) => self.open(app),
+            MenuItem::Reboot => interrupts::reboot(),
+            MenuItem::Shutdown => interrupts::shutdown(),
+        }
+    }
+
+    fn do_setup(&mut self) {
+        if self.setup_step >= 2 {
+            if let Some(i) = self.wins.iter().position(|w| w.app == App::Setup) {
+                let id = self.wins[i].id;
+                self.close(id);
+            }
+            return;
+        }
+        self.setup_step = 1;
+        match install_system() {
+            Ok(n) => {
+                self.setup_step = 2;
+                self.setup_status = format!("Instalado com sucesso ({} arquivos).", n);
+            }
+            Err(e) => {
+                self.setup_step = 0;
+                self.setup_status = format!("Erro: {}", e);
             }
         }
     }
 
-    let out_h = prompt_y.saturating_sub(8 + body_top);
-    let visible = (out_h / line_h).max(1);
-    let total = vlines.len();
-    let max_offset = total.saturating_sub(visible);
-    let eff_offset = scroll_offset.min(max_offset);
-    let end_idx = total - eff_offset;
-    let start_idx = end_idx.saturating_sub(visible);
-    for (row_idx, (bytes, color)) in vlines[start_idx..end_idx].iter().enumerate() {
-        draw_bytes_scaled(buf, info, bytes, inner_x, body_top + row_idx * line_h, scale, *color);
-    }
-
-    let mut prompt = String::from("> ");
-    prompt.push_str(line);
-    prompt.push('_');
-    let pb = prompt.as_bytes();
-    let skip = pb.len().saturating_sub(max_cols);
-    draw_bytes_scaled(buf, info, &pb[skip..], inner_x, prompt_y, scale, COL_WARN);
-}
-
-fn draw_desktop_icons(buf: &mut [u8], info: FrameBufferInfo, selected: usize, bar_h: usize) {
-    let usable_h = info.height.saturating_sub(bar_h);
-    draw_nemonos_wallpaper(buf, info);
-
-    let cx2 = (info.width * 74) / 100;
-    let cy2 = (usable_h * 22) / 100;
-    draw_rect_outline(buf, info, cx2.saturating_sub(36), cy2.saturating_sub(36), 72, 72, [0x88, 0x98, 0xe8]);
-    let cx3 = (info.width * 42) / 100;
-    let cy3 = (usable_h * 45) / 100;
-    draw_rect_outline(buf, info, cx3.saturating_sub(48), cy3.saturating_sub(48), 96, 96, [0x7c, 0x8c, 0xd8]);
-
-    let labels = ["SETUP", "SHELL", "SYSINFO"];
-    let accents = [[0x00, 0x67, 0xc0], [0x34, 0xa8, 0x53], [0xfb, 0xbc, 0x05]];
-
-    for (idx, &lbl) in labels.iter().enumerate() {
-        let (x0, y0) = icon_origin(idx);
-        let is_sel = idx == selected;
-        let card_bg = if is_sel { [0x26, 0x35, 0x4d] } else { [0x17, 0x22, 0x33] };
-        let border_c = if is_sel { [0x4c, 0x8b, 0xf5] } else { [0x3a, 0x4b, 0x63] };
-        fill_rect(buf, info, x0, y0, ICON_W, ICON_H, card_bg);
-        draw_rect_outline(buf, info, x0, y0, ICON_W, ICON_H, border_c);
-        fill_rect(buf, info, x0 + 6, y0 + 6, 12, ICON_H.saturating_sub(12), accents[idx]);
-        draw_text_scaled(buf, info, lbl, x0 + 24, y0 + (ICON_H.saturating_sub(8 * ICON_SCALE)) / 2, ICON_SCALE, [0xf8, 0xf9, 0xfa]);
-    }
-}
-
-const ICON_SCALE: usize = 2;
-const ICON_W: usize = 12 * 8 * ICON_SCALE + 16;
-const ICON_H: usize = 8 * ICON_SCALE + 28;
-
-fn icon_origin(idx: usize) -> (usize, usize) {
-    (28, 28 + idx * (ICON_H + 16))
-}
-
-fn draw_start_menu(buf: &mut [u8], info: FrameBufferInfo, selected_item: usize, bar_h: usize) {
-    let scale = 2;
-    let menu_w = 24 * 8 * scale + 24;
-    let items = ["OPEN SETUP", "OPEN SHELL", "OPEN SYSINFO", "REBOOT SYSTEM"];
-    let row_h = 8 * scale + 14;
-    let menu_h = items.len() * row_h + 24;
-    let x0 = 8;
-    let y0 = info.height.saturating_sub(bar_h + menu_h + 6);
-
-    fill_rect(buf, info, x0, y0, menu_w, menu_h, [0x1b, 0x20, 0x2c]);
-    draw_rect_outline(buf, info, x0, y0, menu_w, menu_h, [0x4c, 0x8b, 0xf5]);
-    draw_text_scaled(buf, info, "NEMONOS MENU", x0 + 12, y0 + 8, scale, [0xfb, 0xbc, 0x05]);
-
-    for (idx, &label) in items.iter().enumerate() {
-        let iy = y0 + 26 + idx * row_h;
-        if idx == selected_item {
-            fill_rect(buf, info, x0 + 6, iy - 3, menu_w.saturating_sub(12), row_h - 2, [0x00, 0x67, 0xc0]);
+    fn open_selected_file(&mut self) {
+        let files = fs::list();
+        if let Some((name, _)) = files.get(self.file_sel.min(files.len().saturating_sub(1))) {
+            self.note_text = fs::cat(name).unwrap_or_default();
+            self.note_name = name.clone();
+            self.note_dirty = false;
+            self.note_msg.clear();
+            self.open(App::Notes);
         }
-        let fg = if idx == selected_item { [0xff, 0xff, 0xff] } else { [0xe2, 0xe8, 0xf0] };
-        draw_text_scaled(buf, info, label, x0 + 14, iy, scale, fg);
     }
-}
 
-fn draw_cursor(buf: &mut [u8], info: FrameBufferInfo, cx: usize, cy: usize) {
-    for row in 0..11usize {
-        let span = (row / 2) + 1;
-        for col in 0..span {
-            let px = cx + col;
-            let py = cy + row;
-            if px < info.width && py < info.height {
-                let color = if col == 0 || col + 1 == span || row == 10 {
-                    [0x18, 0x18, 0x24]
-                } else {
-                    [0xff, 0xff, 0xff]
-                };
-                put_pixel(buf, info, px, py, color);
+    fn save_note(&mut self) {
+        let r = fs::write(&self.note_name.clone(), &self.note_text.clone()).and_then(|_| fs::save_to_disk());
+        match r {
+            Ok(_) => {
+                self.note_dirty = false;
+                self.note_msg = String::from("salvo no disco");
+            }
+            Err(e) => {
+                // mesmo sem disco o arquivo fica na RAM
+                self.note_dirty = false;
+                self.note_msg = format!("salvo na RAM (disco: {})", e);
             }
         }
     }
+
+    /// Trata uma tecla. Devolve true se a tela precisa ser redesenhada.
+    fn on_key(&mut self, ev: KeyEvent) -> bool {
+        match ev {
+            KeyEvent::Menu => {
+                self.start_open = !self.start_open;
+                self.start_sel = 0;
+                return true;
+            }
+            KeyEvent::CloseWindow => {
+                if let Some(i) = self.focused() {
+                    let id = self.wins[i].id;
+                    self.close(id);
+                }
+                return true;
+            }
+            KeyEvent::SwitchWindow => {
+                self.cycle_windows();
+                return true;
+            }
+            _ => {}
+        }
+
+        if self.start_open {
+            match ev {
+                KeyEvent::Up => self.start_sel = (self.start_sel + MENU_ITEMS.len() - 1) % MENU_ITEMS.len(),
+                KeyEvent::Down | KeyEvent::Tab => self.start_sel = (self.start_sel + 1) % MENU_ITEMS.len(),
+                KeyEvent::Enter => self.activate_menu_item(self.start_sel),
+                KeyEvent::Escape => self.start_open = false,
+                _ => {}
+            }
+            return true;
+        }
+
+        let Some(fi) = self.focused() else {
+            // área de trabalho
+            let n = APPS.len();
+            match ev {
+                KeyEvent::Up => self.icon_sel = Some(self.icon_sel.map_or(n - 1, |s| (s + n - 1) % n)),
+                KeyEvent::Down | KeyEvent::Tab => self.icon_sel = Some(self.icon_sel.map_or(0, |s| (s + 1) % n)),
+                KeyEvent::Enter => {
+                    if let Some(s) = self.icon_sel {
+                        self.open(APPS[s]);
+                    }
+                }
+                KeyEvent::Escape => self.icon_sel = None,
+                _ => return false,
+            }
+            return true;
+        };
+
+        let app = self.wins[fi].app;
+        let id = self.wins[fi].id;
+        match app {
+            App::Terminal => self.terminal_key(ev),
+            App::Notes => match ev {
+                KeyEvent::Char(c) => {
+                    if self.note_text.len() < MAX_NOTE {
+                        self.note_text.push(c as char);
+                        self.note_dirty = true;
+                        self.note_msg.clear();
+                    }
+                }
+                KeyEvent::Enter => {
+                    self.note_text.push('\n');
+                    self.note_dirty = true;
+                    self.note_msg.clear();
+                }
+                KeyEvent::Tab => {
+                    self.note_text.push_str("    ");
+                    self.note_dirty = true;
+                }
+                KeyEvent::Backspace => {
+                    self.note_text.pop();
+                    self.note_dirty = true;
+                    self.note_msg.clear();
+                }
+                KeyEvent::Save => self.save_note(),
+                _ => return false,
+            },
+            App::Files => {
+                let count = fs::list().len();
+                self.files_msg.clear();
+                match ev {
+                    KeyEvent::Up => self.file_sel = self.file_sel.saturating_sub(1),
+                    KeyEvent::Down => self.file_sel = (self.file_sel + 1).min(count.saturating_sub(1)),
+                    KeyEvent::Enter => self.open_selected_file(),
+                    KeyEvent::Delete => {
+                        let files = fs::list();
+                        if let Some((name, _)) = files.get(self.file_sel) {
+                            let _ = fs::rm(name);
+                            self.files_msg = format!("{} apagado (S para gravar no disco)", name);
+                            self.file_sel = self.file_sel.min(files.len().saturating_sub(2));
+                        }
+                    }
+                    KeyEvent::Char(b's') | KeyEvent::Char(b'S') | KeyEvent::Save => {
+                        self.files_msg = match fs::save_to_disk() {
+                            Ok(n) => format!("{} arquivo(s) salvos no disco", n),
+                            Err(e) => format!("erro: {}", e),
+                        }
+                    }
+                    KeyEvent::Char(b'l') | KeyEvent::Char(b'L') => {
+                        self.files_msg = match fs::load_from_disk() {
+                            Ok(n) => format!("{} arquivo(s) carregados do disco", n),
+                            Err(e) => format!("erro: {}", e),
+                        };
+                        self.file_sel = 0;
+                    }
+                    KeyEvent::Escape => self.close(id),
+                    _ => return false,
+                }
+            }
+            App::About => match ev {
+                KeyEvent::Escape | KeyEvent::Enter => self.close(id),
+                _ => return false,
+            },
+            App::Setup => match ev {
+                KeyEvent::Enter => self.do_setup(),
+                KeyEvent::Escape => self.close(id),
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    fn terminal_key(&mut self, ev: KeyEvent) {
+        match ev {
+            KeyEvent::PageUp => self.scroll += 5,
+            KeyEvent::PageDown => self.scroll = self.scroll.saturating_sub(5),
+            KeyEvent::ClearScreen => {
+                self.term_logs.clear();
+                self.scroll = 0;
+            }
+            KeyEvent::Up => {
+                if !self.history.is_empty() {
+                    let idx = match self.hist_idx {
+                        None => self.history.len() - 1,
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.hist_idx = Some(idx);
+                    self.term_line = self.history[idx].clone();
+                }
+            }
+            KeyEvent::Down => {
+                if let Some(i) = self.hist_idx {
+                    if i + 1 < self.history.len() {
+                        self.hist_idx = Some(i + 1);
+                        self.term_line = self.history[i + 1].clone();
+                    } else {
+                        self.hist_idx = None;
+                        self.term_line.clear();
+                    }
+                }
+            }
+            KeyEvent::Tab => {
+                // autocompletar o nome do comando
+                const CMDS: &[&str] = &[
+                    "help", "clear", "info", "echo", "reboot", "desligar", "data", "teclado", "abrir", "ls", "touch", "write",
+                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup",
+                ];
+                let cur = self.term_line.trim_start();
+                if !cur.is_empty() && !cur.contains(' ') {
+                    if let Some(m) = CMDS.iter().find(|c| c.starts_with(cur)) {
+                        self.term_line = format!("{} ", m);
+                    }
+                }
+            }
+            KeyEvent::Char(c) => {
+                if self.term_line.chars().count() < MAX_LINE {
+                    self.term_line.push(c as char);
+                }
+            }
+            KeyEvent::Backspace => {
+                self.term_line.pop();
+            }
+            KeyEvent::Enter => {
+                let cmd = String::from(self.term_line.trim());
+                self.term_line.clear();
+                self.hist_idx = None;
+                self.scroll = 0;
+                self.log(format!("$ {}", cmd), MUTED);
+                if !cmd.is_empty() {
+                    if self.history.len() >= MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.history.push(cmd.clone());
+                    match self.run_command(&cmd) {
+                        ShellAction::None => {}
+                        ShellAction::Clear => self.term_logs.clear(),
+                        ShellAction::Open(app) => self.open(app),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Janela visível mais alta sob o ponto.
+    fn window_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.z
+            .iter()
+            .rev()
+            .filter_map(|&id| self.win_index(id))
+            .find(|&i| !self.wins[i].minimized && self.wins[i].rect.contains(x, y))
+    }
+
+    fn on_click(&mut self, x: i32, y: i32, double: bool) {
+        // menu Iniciar
+        if self.start_open {
+            if self.start_menu_rect().contains(x, y) {
+                for i in 0..MENU_ITEMS.len() {
+                    if self.menu_item_rect(i).contains(x, y) {
+                        self.activate_menu_item(i);
+                        return;
+                    }
+                }
+                return;
+            }
+            self.start_open = false;
+            if self.start_button_rect().contains(x, y) {
+                return;
+            }
+        }
+
+        // barra de tarefas
+        if self.taskbar_rect().contains(x, y) {
+            if self.start_button_rect().contains(x, y) {
+                self.start_open = true;
+                self.start_sel = 0;
+                return;
+            }
+            if self.layout_rect().contains(x, y) {
+                interrupts::set_layout_abnt2(!interrupts::layout_is_abnt2());
+                return;
+            }
+            for i in 0..self.wins.len() {
+                if self.pill_rect(i).contains(x, y) {
+                    let id = self.wins[i].id;
+                    if self.focused() == Some(i) {
+                        self.wins[i].minimized = true;
+                    } else {
+                        self.focus(id);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
+        // janelas
+        if let Some(i) = self.window_at(x, y) {
+            let id = self.wins[i].id;
+            self.focus(id);
+            let r = self.wins[i].rect;
+            let [bmin, bmax, bclose] = title_buttons(r);
+            if bclose.contains(x, y) {
+                self.close(id);
+                return;
+            }
+            if bmin.contains(x, y) {
+                self.wins[i].minimized = true;
+                return;
+            }
+            if bmax.contains(x, y) {
+                self.toggle_maximize(i);
+                return;
+            }
+            if y < r.y + TITLE_H {
+                if double {
+                    self.toggle_maximize(i);
+                } else if self.wins[i].saved.is_none() {
+                    self.drag = Some((id, x - r.x, y - r.y));
+                }
+                return;
+            }
+            match self.wins[i].app {
+                App::Setup => {
+                    if self.setup_button_rect(r).contains(x, y) {
+                        self.do_setup();
+                    }
+                }
+                App::Files => {
+                    let count = fs::list().len();
+                    let c = content_rect(r);
+                    let max_rows = ((c.h - 80) / 30).max(1) as usize;
+                    let first = if self.file_sel >= max_rows { self.file_sel + 1 - max_rows } else { 0 };
+                    for vis in 0..max_rows {
+                        if self.files_row_rect(r, vis).contains(x, y) && first + vis < count {
+                            self.file_sel = first + vis;
+                            self.files_msg.clear();
+                            if double {
+                                self.open_selected_file();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // ícones da área de trabalho
+        self.icon_sel = None;
+        for i in 0..APPS.len() {
+            if desktop_icon_rect(i).contains(x, y) {
+                self.icon_sel = Some(i);
+                if double {
+                    self.open(APPS[i]);
+                }
+            }
+        }
+    }
+
+    /// Trata um pacote do mouse. Devolve (redesenhar_tudo, só_moveu_o_cursor).
+    fn on_mouse(&mut self, dx: i16, dy: i16, buttons: u8) -> (bool, bool) {
+        let ox = self.mouse_x;
+        let oy = self.mouse_y;
+        self.mouse_x = (self.mouse_x + dx as i32).clamp(0, self.w - 1);
+        self.mouse_y = (self.mouse_y + dy as i32).clamp(0, self.h - 1);
+        let moved = ox != self.mouse_x || oy != self.mouse_y;
+        let pressed = buttons & 1 != 0 && self.buttons & 1 == 0;
+        let released = buttons & 1 == 0 && self.buttons & 1 != 0;
+        self.buttons = buttons;
+        let mut redraw = false;
+
+        if let Some((id, offx, offy)) = self.drag {
+            if released {
+                self.drag = None;
+            } else if moved {
+                if let Some(i) = self.win_index(id) {
+                    let r = &mut self.wins[i].rect;
+                    r.x = (self.mouse_x - offx).clamp(80 - r.w, self.w - 80);
+                    r.y = (self.mouse_y - offy).clamp(0, self.h - TASKBAR_H - TITLE_H);
+                    redraw = true;
+                }
+            }
+        }
+
+        if pressed {
+            let now = interrupts::ticks();
+            let (t, lx, ly) = self.last_click;
+            let double = now.saturating_sub(t) < interrupts::TICK_HZ / 2 && (lx - self.mouse_x).abs() < 6 && (ly - self.mouse_y).abs() < 6;
+            self.last_click = if double { (0, -100, -100) } else { (now, self.mouse_x, self.mouse_y) };
+            self.on_click(self.mouse_x, self.mouse_y, double);
+            redraw = true;
+        }
+
+        // destaque no menu Iniciar segue o mouse
+        if self.start_open && moved {
+            for i in 0..MENU_ITEMS.len() {
+                if self.menu_item_rect(i).contains(self.mouse_x, self.mouse_y) && self.start_sel != i {
+                    self.start_sel = i;
+                    redraw = true;
+                }
+            }
+        }
+        (redraw, moved)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_desktop_scene(
-    buf: &mut [u8],
-    info: FrameBufferInfo,
-    bar_h: usize,
-    icon_selected: usize,
-    active_win: &str,
-    installer_step: u8,
-    installer_pct: usize,
-    installer_status: &str,
-    start_menu_open: bool,
-    menu_selected: usize,
-    ui_ticks: u64,
-    shell_line: &str,
-    logs: &[LogEntry],
-    scroll_offset: usize,
-) {
-    // Cada tela desenha o próprio fundo; antes os ícones eram desenhados e logo
-    // apagados por um segundo desenho do wallpaper nas janelas.
-    match active_win {
-        "SETUP" => draw_windows_installer(buf, info, installer_step, installer_pct, installer_status),
-        "SYSINFO" => draw_sys_window(buf, info, ui_ticks),
-        "SHELL" => {
-            draw_nemonos_wallpaper(buf, info);
-            draw_shell_window(buf, info, bar_h, shell_line, logs, scroll_offset);
-        }
-        _ => draw_desktop_icons(buf, info, icon_selected, bar_h),
-    }
-    if start_menu_open {
-        draw_start_menu(buf, info, menu_selected, bar_h);
-    }
-    draw_taskbar(buf, info, active_win, ui_ticks);
-    if active_win == "DESKTOP" && !start_menu_open {
-        // Ponteiro acompanha exatamente o ícone selecionado.
-        let (ix, iy) = icon_origin(icon_selected);
-        draw_cursor(buf, info, ix + ICON_W - 40, iy + ICON_H / 2);
-    }
-}
+// ---------------------------------------------------------------------------
+// Ponto de entrada
+// ---------------------------------------------------------------------------
 
 fn halt_loop() -> ! {
     loop {
@@ -737,226 +1510,81 @@ fn halt_loop() -> ! {
 }
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    // Heap, serial e interrupções são inicializados antes de qualquer coisa que possa
-    // falhar, inclusive o caso sem framebuffer (antes ficava mudo, sem log algum).
     allocator::init_heap();
     serial::init();
-    interrupts::init();
 
     let Some(framebuffer) = boot_info.framebuffer.as_mut() else {
         serial_println!("[NemonOS] bootloader nao forneceu framebuffer");
         halt_loop();
     };
     let info = framebuffer.info();
-    let buffer = framebuffer.buffer_mut();
+    let fb = framebuffer.buffer_mut();
+    serial_println!("[NemonOS] {} iniciando ({}x{}, {:?})", VERSION, info.width, info.height, info.pixel_format);
 
-    serial_println!("[NemonOS] Booting x86_64 ({}x{})", info.width, info.height);
+    let mut wall = Canvas::new(info.width, info.height);
+    gfx::render_wallpaper(&mut wall);
+    let mut cv = Canvas::new(info.width, info.height);
 
-    let mut line = String::new();
-    let mut history: Vec<String> = Vec::new();
-    let mut hist_idx: Option<usize> = None;
-    let mut logs: Vec<LogEntry> = Vec::new();
-    let mut scroll_offset: usize = 0;
-    let mut ui_ticks: u64 = 0;
-    let mut start_menu_open = false;
-    let mut menu_selected: usize = 0;
-    let mut icon_selected: usize = 0;
-    let mut active_win: &str = "DESKTOP";
-    let bar_h: usize = 32;
-    let mut installer_step: u8 = 0;
-    let mut installer_pct: usize = 15;
-    let mut installer_status = String::from("READY TO INSTALL ON ATA DISK");
-
-    // Redesenha a cena inteira com o estado atual.
-    macro_rules! redraw {
-        () => {
-            render_desktop_scene(
-                buffer,
-                info,
-                bar_h,
-                icon_selected,
-                active_win,
-                installer_step,
-                installer_pct,
-                &installer_status,
-                start_menu_open,
-                menu_selected,
-                ui_ticks,
-                &line,
-                &logs,
-                scroll_offset,
-            )
-        };
+    interrupts::init();
+    // Se houver um NMONFS1 no disco, carrega os arquivos salvos.
+    match fs::load_from_disk() {
+        Ok(n) => serial_println!("[fs] {} arquivo(s) carregados", n),
+        Err(e) => serial_println!("[fs] sem dados no disco: {}", e),
     }
 
-    while interrupts::pop_key().is_some() {}
-    redraw!();
+    let mut os = Os::new(info.width as i32, info.height as i32);
+    if let Ok(t) = fs::cat("notas.txt") {
+        os.note_text = t;
+    }
+
+    os.render(&mut cv, &wall);
+    cv.present(fb, &info);
+    let mut cursor = (os.mouse_x, os.mouse_y);
+    gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+    let mut last_sec_tick = interrupts::ticks();
 
     loop {
-        let ev = match interrupts::pop_key() {
-            Some(ev) => ev,
-            None => {
-                interrupts::wait_for_key();
-                continue;
-            }
-        };
-        ui_ticks = ui_ticks.wrapping_add(1);
-        serial_println!(
-            "[KEY] ev={:?} win={} menu={} icon={} sel={}",
-            ev,
-            active_win,
-            start_menu_open,
-            icon_selected,
-            menu_selected
-        );
-
-        if ev == KeyEvent::Escape {
-            if start_menu_open {
-                start_menu_open = false;
-            } else if active_win != "DESKTOP" {
-                active_win = "DESKTOP";
-            }
-            redraw!();
-            continue;
-        }
-
-        if start_menu_open {
+        let mut redraw = false;
+        let mut cursor_moved = false;
+        let mut got_event = false;
+        while let Some(ev) = interrupts::pop_event() {
+            got_event = true;
             match ev {
-                KeyEvent::Up => menu_selected = (menu_selected + 3) % 4,
-                KeyEvent::Down => menu_selected = (menu_selected + 1) % 4,
-                KeyEvent::Tab => start_menu_open = false,
-                KeyEvent::Enter => {
-                    start_menu_open = false;
-                    match menu_selected {
-                        0 => active_win = "SETUP",
-                        1 => active_win = "SHELL",
-                        2 => active_win = "SYSINFO",
-                        _ => {
-                            serial_println!("[NEMONOS] Reboot from Start Menu");
-                            interrupts::reboot();
-                        }
-                    }
+                Event::Key(k) => redraw |= os.on_key(k),
+                Event::Mouse { dx, dy, buttons } => {
+                    let (r, m) = os.on_mouse(dx, dy, buttons);
+                    redraw |= r;
+                    cursor_moved |= m;
                 }
-                _ => {}
             }
-            redraw!();
-            continue;
         }
 
-        match active_win {
-            "SETUP" => {
-                match ev {
-                    KeyEvent::Tab => start_menu_open = true,
-                    KeyEvent::Enter => {
-                        if installer_step < 2 {
-                            installer_step = 1;
-                            installer_pct = 50;
-                            installer_status = String::from("WRITING LBA63 + NMONFS1...");
-                            redraw!();
-                            match install_system() {
-                                Ok(n) => {
-                                    installer_step = 2;
-                                    installer_pct = 100;
-                                    installer_status = format!("INSTALLED ({} FILES) OK", n);
-                                }
-                                Err(e) => {
-                                    // Em caso de erro a barra não vai a 100%; ENTER tenta de novo.
-                                    installer_status = format!("ERROR: {} (ENTER TO RETRY)", e);
-                                }
-                            }
-                        } else {
-                            active_win = "SHELL";
-                        }
-                    }
-                    _ => {}
-                }
-                redraw!();
+        // uma vez por segundo: relógio (e o "ligado há" do Sobre)
+        let now = interrupts::ticks();
+        if now.wrapping_sub(last_sec_tick) >= interrupts::TICK_HZ {
+            last_sec_tick = now;
+            let t = rtc::now();
+            let about_open = os.wins.iter().any(|w| w.app == App::About && !w.minimized);
+            if t.minute != os.clock.minute || t.hour != os.clock.hour || about_open {
+                redraw = true;
             }
-            "DESKTOP" => {
-                match ev {
-                    KeyEvent::Up => icon_selected = (icon_selected + 2) % 3,
-                    KeyEvent::Down => icon_selected = (icon_selected + 1) % 3,
-                    KeyEvent::Tab => start_menu_open = true,
-                    KeyEvent::Enter => {
-                        active_win = match icon_selected {
-                            0 => "SETUP",
-                            1 => "SHELL",
-                            _ => "SYSINFO",
-                        };
-                    }
-                    _ => {}
-                }
-                redraw!();
-            }
-            "SYSINFO" => {
-                if ev == KeyEvent::Tab {
-                    start_menu_open = true;
-                }
-                redraw!();
-            }
-            _ => {
-                // SHELL
-                match ev {
-                    KeyEvent::Tab => start_menu_open = true,
-                    KeyEvent::PageUp => scroll_offset = (scroll_offset + 5).min(MAX_LOGS * 4),
-                    KeyEvent::PageDown => scroll_offset = scroll_offset.saturating_sub(5),
-                    KeyEvent::ClearScreen => {
-                        logs.clear();
-                        scroll_offset = 0;
-                    }
-                    KeyEvent::Up => {
-                        if !history.is_empty() {
-                            let idx = match hist_idx {
-                                None => history.len() - 1,
-                                Some(i) => i.saturating_sub(1),
-                            };
-                            hist_idx = Some(idx);
-                            line = history[idx].clone();
-                        }
-                    }
-                    KeyEvent::Down => {
-                        if let Some(i) = hist_idx {
-                            if i + 1 < history.len() {
-                                hist_idx = Some(i + 1);
-                                line = history[i + 1].clone();
-                            } else {
-                                hist_idx = None;
-                                line.clear();
-                            }
-                        }
-                    }
-                    KeyEvent::Char(c) => {
-                        if line.len() < MAX_LINE {
-                            line.push(c as char);
-                        }
-                    }
-                    KeyEvent::Backspace => {
-                        line.pop();
-                    }
-                    KeyEvent::Enter => {
-                        let cmd = String::from(line.trim());
-                        line.clear();
-                        hist_idx = None;
-                        scroll_offset = 0;
-                        if !cmd.is_empty() {
-                            if history.len() >= MAX_HISTORY {
-                                history.remove(0);
-                            }
-                            history.push(cmd.clone());
-                            push_log(&mut logs, format!("> {}", cmd), COL_INFO);
-                            match run_command(&cmd, &mut logs) {
-                                ShellAction::None => {}
-                                ShellAction::ClearLogs => logs.clear(),
-                                ShellAction::OpenSetup => active_win = "SETUP",
-                                ShellAction::ToggleMenu => start_menu_open = !start_menu_open,
-                                ShellAction::GoDesktop => active_win = "DESKTOP",
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                redraw!();
-            }
+            os.clock = t;
+        }
+
+        if redraw {
+            os.render(&mut cv, &wall);
+            cv.present(fb, &info);
+            cursor = (os.mouse_x, os.mouse_y);
+            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+        } else if cursor_moved {
+            // só o mouse andou: apaga o cursor antigo copiando a cena e desenha no lugar novo
+            cv.present_rect(fb, &info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
+            cursor = (os.mouse_x, os.mouse_y);
+            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+        }
+
+        if !got_event {
+            interrupts::wait_for_event();
         }
     }
 }

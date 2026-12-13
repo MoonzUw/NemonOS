@@ -28,6 +28,14 @@ fn main() {
         .args([
             "-vga",
             "std",
+            "-m",
+            "256M",
+            // relógio do NemonOS = hora local do seu computador
+            "-rtc",
+            "base=localtime",
+            // usa KVM se existir (bem mais rápido); senão cai para emulação
+            "-machine",
+            "accel=kvm:tcg",
             "-serial",
             "stdio",
             "-drive",
