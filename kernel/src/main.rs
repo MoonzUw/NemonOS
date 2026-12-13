@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod allocator;
 mod disk;
+mod doom;
 mod font_data;
 mod fs;
 mod gfx;
@@ -23,11 +24,16 @@ use core::panic::PanicInfo;
 use gfx::{CHAR_H, CHAR_W, Canvas, Color, Rect, rgb};
 use interrupts::{Event, KeyEvent};
 
-pub static BOOTLOADER_CONFIG: BootloaderConfig = BootloaderConfig::new_default();
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    // O Doom (C) usa bem mais pilha que o resto do kernel.
+    config.kernel_stack_size = 1024 * 1024;
+    config
+};
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 // ---------------------------------------------------------------------------
 // Tema
@@ -62,9 +68,10 @@ enum App {
     Notes,
     About,
     Setup,
+    Doom,
 }
 
-const APPS: [App; 5] = [App::Terminal, App::Files, App::Notes, App::About, App::Setup];
+const APPS: [App; 6] = [App::Terminal, App::Files, App::Notes, App::Doom, App::About, App::Setup];
 
 impl App {
     fn name(self) -> &'static str {
@@ -74,6 +81,7 @@ impl App {
             App::Notes => "Notas",
             App::About => "Sobre",
             App::Setup => "Instalar",
+            App::Doom => "Doom",
         }
     }
     fn subtitle(self) -> &'static str {
@@ -83,6 +91,7 @@ impl App {
             App::Notes => "Editor de texto",
             App::About => "Informações do sistema",
             App::Setup => "Instalar no disco",
+            App::Doom => "Jogo clássico (shareware)",
         }
     }
     fn size(self) -> (i32, i32) {
@@ -92,6 +101,8 @@ impl App {
             App::Notes => (600, 420),
             App::About => (460, 430),
             App::Setup => (540, 380),
+            // 640x480 de jogo (4:3) + borda e barra de título
+            App::Doom => (642, TITLE_H + 481),
         }
     }
     fn from_name(s: &str) -> Option<App> {
@@ -101,6 +112,7 @@ impl App {
             "notas" | "notes" => Some(App::Notes),
             "sobre" | "about" | "sysinfo" => Some(App::About),
             "instalar" | "setup" => Some(App::Setup),
+            "doom" | "jogo" => Some(App::Doom),
             _ => None,
         }
     }
@@ -132,10 +144,11 @@ enum MenuItem {
     Shutdown,
 }
 
-const MENU_ITEMS: [MenuItem; 7] = [
+const MENU_ITEMS: [MenuItem; 8] = [
     MenuItem::App(App::Terminal),
     MenuItem::App(App::Files),
     MenuItem::App(App::Notes),
+    MenuItem::App(App::Doom),
     MenuItem::App(App::About),
     MenuItem::App(App::Setup),
     MenuItem::Reboot,
@@ -322,6 +335,11 @@ fn draw_icon(cv: &mut Canvas, app: App, x: i32, y: i32, s: i32) {
             let scale = if s >= 40 { 2 } else { 1 };
             cv.char_scaled(x + (s - 8 * scale) / 2, y + (s - 16 * scale) / 2 + scale, 'i', 0xffffff, scale);
         }
+        App::Doom => {
+            cv.round_vgradient(Rect::new(x, y, s, s), rad, rgb(0xd9, 0x48, 0x2b), rgb(0x4a, 0x0d, 0x0a));
+            let scale = if s >= 40 { 3 } else { (s / 16).max(1) };
+            cv.char_scaled(x + (s - 8 * scale) / 2, y + (s - 16 * scale) / 2 + scale, 'D', rgb(0xff, 0xd2, 0x6a), scale);
+        }
         App::Setup => {
             cv.round_vgradient(Rect::new(x, y, s, s), rad, rgb(0x34, 0xd3, 0x99), rgb(0x05, 0x96, 0x69));
             let cx = x + s / 2;
@@ -387,7 +405,7 @@ impl Os {
     }
     fn menu_item_rect(&self, i: usize) -> Rect {
         let m = self.start_menu_rect();
-        let extra = if i >= 5 { 10 } else { 0 };
+        let extra = if i >= 6 { 10 } else { 0 };
         Rect::new(m.x + 8, m.y + 72 + i as i32 * 42 + extra, m.w - 16, 40)
     }
     fn setup_button_rect(&self, r: Rect) -> Rect {
@@ -493,6 +511,9 @@ impl Os {
         self.z.push(id);
         if app == App::Files {
             self.file_sel = 0;
+        }
+        if app == App::Doom {
+            doom::begin_loading();
         }
         serial_println!("[ui] abriu {}", app.name());
     }
@@ -611,12 +632,67 @@ impl Os {
             App::Notes => self.draw_notes(cv, c, focused),
             App::About => self.draw_about(cv, c),
             App::Setup => self.draw_setup(cv, r),
+            App::Doom => self.draw_doom(cv, c, focused),
         }
         cv.reset_clip();
         if rad > 0 {
             cv.restore_bottom_corners(r, rad, &corner_l, &corner_r);
         }
         cv.round_outline(r, rad.max(1), 0x000000, if focused { 60 } else { 35 });
+    }
+
+    /// Área onde o quadro do Doom aparece dentro do conteúdo da janela (mantém 4:3).
+    fn doom_dest(c: Rect) -> Rect {
+        let mut w = c.w;
+        let mut h = c.w * 3 / 4;
+        if h > c.h {
+            h = c.h;
+            w = h * 4 / 3;
+        }
+        Rect::new(c.x + (c.w - w) / 2, c.y + (c.h - h) / 2, w, h)
+    }
+
+    /// Conteúdo da janela do Doom, se ela é a janela em foco (para o desenho rápido).
+    fn doom_focus_content(&self) -> Option<Rect> {
+        let i = self.focused()?;
+        (self.wins[i].app == App::Doom).then(|| content_rect(self.wins[i].rect))
+    }
+
+    fn draw_doom(&self, cv: &mut Canvas, c: Rect, focused: bool) {
+        cv.fill(c, 0x000000);
+        let cx = |t: &str| c.x + (c.w - text_w(t)) / 2;
+        match doom::state() {
+            doom::State::Off | doom::State::Loading => {
+                cv.text_bold(cx("Carregando Doom..."), c.y + c.h / 2 - 30, "Carregando Doom...", 0xffd26a);
+                let t = "Isso leva alguns segundos.";
+                cv.text(cx(t), c.y + c.h / 2 - 4, t, 0xb0b0b0);
+            }
+            doom::State::Running => {
+                if let Some(fr) = doom::frame() {
+                    let dst = Self::doom_dest(c);
+                    cv.blit_scaled(dst, fr, doom::W, doom::H);
+                    if !focused {
+                        cv.blend(dst, 0x000000, 120);
+                        let t = "Pausado - clique na janela para continuar";
+                        cv.text_shadow(cx(t), c.y + c.h / 2 - 8, t, 0xffffff);
+                    }
+                }
+            }
+            doom::State::Exited(code) => {
+                let t = if code == 0 { "O jogo foi encerrado." } else { "O Doom parou com um erro." };
+                cv.text_bold(cx(t), c.y + c.h / 2 - 40, t, 0xffd26a);
+                let err = doom::error_text();
+                if !err.is_empty() {
+                    let e = ellipsize(&err, c.w - 40);
+                    cv.text(c.x + (c.w - text_w(&e)) / 2, c.y + c.h / 2 - 12, &e, 0xff8a80);
+                }
+                let t2 = "O Doom só roda uma vez por boot: reinicie o NemonOS para jogar de novo.";
+                let t2 = ellipsize(t2, c.w - 20);
+                cv.text(c.x + (c.w - text_w(&t2)) / 2, c.y + c.h / 2 + 16, &t2, 0xb0b0b0);
+                let t3 = "Pressione Esc para fechar esta janela.";
+                cv.text(cx(t3), c.y + c.h / 2 + 40, t3, 0xb0b0b0);
+            }
+        }
     }
 
     fn draw_terminal(&self, cv: &mut Canvas, c: Rect, focused: bool) {
@@ -928,7 +1004,7 @@ impl Os {
 
         for (i, item) in MENU_ITEMS.iter().enumerate() {
             let r = self.menu_item_rect(i);
-            if i == 5 {
+            if i == 6 {
                 cv.hline(m.x + 12, r.y - 6, m.w - 24, BORDER);
             }
             if i == self.start_sel {
@@ -992,7 +1068,7 @@ impl Os {
                 self.log(String::from("Arquivos: ls  cat <arq>  touch <arq>  write <arq> <texto>  rm <arq>"), TEXT);
                 self.log(String::from("Disco:    save  load  install  diskread <lba>  hexdump <lba> [off]  diskwrite <lba> <txt>"), TEXT);
                 self.log(String::from("Sistema:  abrir <app>  data  teclado [abnt2|us]  info  echo  clear  reboot  desligar"), TEXT);
-                self.log(String::from("Apps:     terminal  arquivos  notas  sobre  instalar"), MUTED);
+                self.log(String::from("Apps:     terminal  arquivos  notas  doom  sobre  instalar"), MUTED);
             }
             "clear" | "limpar" => return ShellAction::Clear,
             "info" => self.log(format!("NemonOS {} - x86_64, {}x{}, NMONFS1", VERSION, self.w, self.h), T_INFO),
@@ -1291,6 +1367,12 @@ impl Os {
             App::Setup => match ev {
                 KeyEvent::Enter => self.do_setup(),
                 KeyEvent::Escape => self.close(id),
+                _ => return false,
+            },
+            // Com o jogo rodando o teclado vai direto para ele (modo bruto); aqui só
+            // chegam teclas quando o jogo não está ativo.
+            App::Doom => match ev {
+                KeyEvent::Escape if !doom::is_running() => self.close(id),
                 _ => return false,
             },
         }
@@ -1604,11 +1686,42 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             os.clock = t;
         }
 
+        // Doom: um quadro por volta do laço enquanto a janela dele está em foco.
+        // Sem foco o jogo fica pausado.
+        let doom_rect = os.doom_focus_content();
+        // Com o menu Iniciar aberto o jogo pausa e o teclado volta para o sistema.
+        let doom_on = doom_rect.is_some() && doom::is_running() && !os.start_open;
+        doom::set_active(doom_on);
+        let mut doom_frame = false;
+        if doom_on {
+            doom_frame = doom::tick();
+            if !doom::is_running() {
+                redraw = true; // o jogo saiu: mostra a mensagem
+            }
+        }
+
+        let mut start_doom = false;
         if redraw {
             os.render(&mut cv, &wall);
             cv.present(fb, &info);
             cursor = (os.mouse_x, os.mouse_y);
             gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+            // a tela "Carregando..." já está visível: pode começar a carregar de verdade
+            start_doom = doom::is_loading() && os.doom_focus_content().is_some();
+        } else if doom_frame {
+            if let Some(c) = doom_rect {
+                if cursor_moved {
+                    cv.present_rect(fb, &info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
+                }
+                if let Some(fr) = doom::frame() {
+                    cv.set_clip(c);
+                    cv.blit_scaled(Os::doom_dest(c), fr, doom::W, doom::H);
+                    cv.reset_clip();
+                    cv.present_rect(fb, &info, c);
+                    gfx::draw_cursor(fb, &info, os.mouse_x, os.mouse_y);
+                    cursor = (os.mouse_x, os.mouse_y);
+                }
+            }
         } else if cursor_moved {
             // só o mouse andou: apaga o cursor antigo copiando a cena e desenha no lugar novo
             cv.present_rect(fb, &info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
@@ -1616,7 +1729,16 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
         }
 
-        if !got_event {
+        if start_doom {
+            doom::start(); // leva alguns segundos
+            last_sec_tick = interrupts::ticks();
+            os.render(&mut cv, &wall);
+            cv.present(fb, &info);
+            cursor = (os.mouse_x, os.mouse_y);
+            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+        }
+
+        if !got_event && !doom_on {
             interrupts::wait_for_event();
         }
     }
