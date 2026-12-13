@@ -4,34 +4,46 @@ An experimental `x86_64` operating system kernel written in Rust (`no_std`) feat
 
 ## Features
 
-- **Custom Framebuffer UI (`1280x720` BGR)**: Direct pixel-level rendering with a procedural cosmic/aurora wallpaper, desktop icons (`SETUP`, `SHELL`, `SYSINFO`), a top-level desktop scene renderer, a bottom taskbar, and an on-screen pointer cursor.
-- **Interactive Modes & Navigation**: Keyboard-driven navigation across desktop icons, windows, and menus (`UP`, `DOWN`, `ENTER`, `TAB`, `ESC`), plus a shell mode.
-- **System Monitor (`SYSINFO`)**: Displays architecture (`X86_64`), filesystem (`NMONFS1` on `LBA 64+`), and disk interface info (`ATA PIO LBA28`).
-- **Storage & Filesystem Modules**: Includes `disk` and `fs` (`RamFs` / `NMONFS1`) modules along with `interrupts` handling for `x86_64`.
-- **QEMU Ready**: Built and tested in QEMU via the `os` runner crate.
+- **Desktop environment**: light-themed windows with title bar (minimize / maximize / close), drag to move, double-click to maximize, start menu, taskbar with open apps, real-time clock (CMOS RTC) and keyboard-layout indicator.
+- **Flicker-free rendering**: the whole scene is composed in a RAM back buffer (with the procedural wallpaper cached) and copied to the framebuffer once per frame; the mouse cursor is drawn separately.
+- **Apps**: Terminal, Files (browse/preview/delete, save/load from disk), Notes (text editor, `Ctrl+S` saves to disk), About (system info) and Setup (installs NMONFS1).
+- **Input**: PS/2 keyboard (ABNT2 with dead keys for accents, or US) and PS/2 mouse; PIT timer at 100 Hz.
+- **Font**: 8x16 bitmap font with lowercase and Latin-1 accents, generated from Terminus Font (SIL OFL 1.1, see `FONT-LICENSE.txt`).
+- **Storage**: ATA PIO LBA28 driver and the `NMONFS1` on-disk filesystem (up to 16 files, 2 KiB each), on a separate data disk (`nemonfs.img`, primary slave) so the boot image is never overwritten. Files are loaded automatically at boot.
+
+## Controls
+
+| Action | Keys / mouse |
+|---|---|
+| Start menu | `Win` key, `Ctrl+Esc`, or click the **N** button |
+| Open app | double-click a desktop icon, or arrows + `Enter` |
+| Close window | close button or `Alt+F4` |
+| Switch window | `Alt+Tab` or click it in the taskbar |
+| Minimize / restore | minimize button, or click the app in the taskbar |
+| Keyboard layout | click **ABNT2/US** in the taskbar, or `teclado us` / `teclado abnt2` in the Terminal |
+| Terminal | `help` lists commands; `Tab` completes, arrows for history, `PgUp/PgDn` scroll |
+
+In the QEMU window, click inside to capture the mouse (`Ctrl+Alt+G` releases it).
 
 ## Project Structure
 
 ```text
 NemonOS/
-├── kernel/   # x86_64 no_std kernel (main UI/shell loop, interrupts, fs, disk)
-└── os/       # Bootloader/runner crate to build and launch the image in QEMU
+├── kernel/   # x86_64 no_std kernel: gfx, window manager/apps, interrupts, rtc, fs, disk
+└── os/       # Builds the BIOS image and launches QEMU (creates nemonfs.img on first run)
 ```
 
 ## Building & Running
 
-Make sure you have Rust and the `x86_64-unknown-none` target installed, along with QEMU:
+Requires a nightly toolchain (pinned by `rust-toolchain.toml`, with `rust-src` and `llvm-tools-preview`) and QEMU:
 
 ```bash
-rustup target add x86_64-unknown-none
-cargo build --target x86_64-unknown-none -p kernel
-cargo build -p os
 cargo run -p os
 ```
 
 ## Status
 
-Active early-stage OS hobby project under continuous iteration—focusing on UI stability, flicker-free scene redraws, and kernel subsystems.
+Active early-stage OS hobby project under continuous iteration—focusing on the desktop environment and kernel subsystems.
 
 ## Support
 
