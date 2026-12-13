@@ -34,7 +34,7 @@ fn wait_not_busy(status: &mut PortReadOnly<u8>) -> Result<(), &'static str> {
         }
         core::hint::spin_loop();
     }
-    Err("ATA TIMEOUT BSY")
+    Err("disco não respondeu (BSY)")
 }
 
 fn wait_drq_or_err(status: &mut PortReadOnly<u8>) -> Result<(), &'static str> {
@@ -43,7 +43,7 @@ fn wait_drq_or_err(status: &mut PortReadOnly<u8>) -> Result<(), &'static str> {
         // ERR/DF só são válidos com BSY limpo.
         if (s & STATUS_BSY) == 0 {
             if (s & (STATUS_ERR | STATUS_DF)) != 0 {
-                return Err("ATA ERR");
+                return Err("erro do disco (setor fora do disco?)");
             }
             if (s & STATUS_DRQ) != 0 {
                 return Ok(());
@@ -51,13 +51,13 @@ fn wait_drq_or_err(status: &mut PortReadOnly<u8>) -> Result<(), &'static str> {
         }
         core::hint::spin_loop();
     }
-    Err("ATA TIMEOUT DRQ")
+    Err("disco não respondeu (DRQ)")
 }
 
 /// Seleciona o drive, programa o LBA e envia o comando (READ/WRITE SECTORS, 1 setor).
 fn issue_command(lba: u32, cmd: u8, status: &mut PortReadOnly<u8>) -> Result<(), &'static str> {
     if (lba & 0x0FFF_FFFF) != lba {
-        return Err("LBA OUT OF RANGE");
+        return Err("LBA fora do limite");
     }
     let mut cnt_port = PortWriteOnly::<u8>::new(ATA_SECTOR_CNT);
     let mut lba_lo = PortWriteOnly::<u8>::new(ATA_LBA_LO);
@@ -68,7 +68,7 @@ fn issue_command(lba: u32, cmd: u8, status: &mut PortReadOnly<u8>) -> Result<(),
 
     // 0xFF = barramento flutuante: não há drive nesse slot.
     if unsafe { status.read() } == 0xFF {
-        return Err("NO DISK");
+        return Err("nenhum disco de dados conectado");
     }
     wait_not_busy(status)?;
     unsafe {
@@ -121,7 +121,7 @@ pub fn write_sector_lba28(lba: u32, data: &[u8; 512]) -> Result<(), &'static str
     // Confere se o flush terminou com erro.
     let s = unsafe { status.read() };
     if (s & (STATUS_ERR | STATUS_DF)) != 0 {
-        return Err("ATA ERR");
+        return Err("erro do disco (setor fora do disco?)");
     }
     Ok(())
 }
@@ -155,7 +155,7 @@ pub fn hexdump_line(lba: u32, offset: usize) -> Result<String, &'static str> {
     let mut sector = [0u8; 512];
     read_sector_lba28(lba, &mut sector)?;
     if offset > sector.len() - 16 {
-        return Err("OFFSET OUT OF RANGE");
+        return Err("offset fora do setor (0..496)");
     }
     let mut line = format!("{:04X}: ", offset);
     for &b in &sector[offset..offset + 16] {

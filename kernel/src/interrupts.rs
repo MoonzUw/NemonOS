@@ -225,21 +225,57 @@ fn ps2_read_data() -> Option<u8> {
     if ps2_wait_read() { Some(unsafe { Port::<u8>::new(0x60).read() }) } else { None }
 }
 
-fn mouse_write(v: u8) -> Option<u8> {
-    ps2_cmd(0xD4);
-    ps2_write_data(v);
-    ps2_read_data() // ACK (0xFA)
+fn ps2_flush() {
+    let mut status = Port::<u8>::new(0x64);
+    let mut data = Port::<u8>::new(0x60);
+    for _ in 0..64 {
+        if unsafe { status.read() } & 0x01 == 0 {
+            break;
+        }
+        let _ = unsafe { data.read() };
+    }
 }
 
+/// Manda um byte ao mouse e espera o ACK (0xFA), descartando qualquer outro byte
+/// (tecla ou movimento que chegou no meio).
+fn mouse_write(v: u8) -> bool {
+    ps2_cmd(0xD4);
+    ps2_write_data(v);
+    for _ in 0..8 {
+        match ps2_read_data() {
+            Some(0xFA) => return true,
+            Some(_) => continue,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Inicializa o controlador PS/2 (teclado + mouse).
+///
+/// Antes o byte de configuração era lido sem desligar as portas: se uma tecla ou
+/// movimento do mouse chegasse durante o boot, esse byte era lido no lugar da
+/// configuração e gravado de volta, desligando as interrupções -> teclado e mouse
+/// mortos até reiniciar.
 fn init_mouse() {
-    ps2_cmd(0xA8); // habilita a porta auxiliar
-    ps2_cmd(0x20); // lê o byte de configuração
+    ps2_cmd(0xAD); // desliga teclado
+    ps2_cmd(0xA7); // desliga mouse
+    ps2_flush();
+
+    ps2_cmd(0x20);
     let cfg = ps2_read_data().unwrap_or(0x47);
-    let cfg = (cfg | 0x02) & !0x20; // IRQ12 on, clock do mouse on
+    // IRQ1 + IRQ12 ligadas, clocks ligados, tradução para set 1 ligada.
+    let cfg = (cfg | 0x01 | 0x02 | 0x40) & !(0x10 | 0x20);
     ps2_cmd(0x60);
     ps2_write_data(cfg);
-    let _ = mouse_write(0xF6); // valores padrão
-    let _ = mouse_write(0xF4); // começa a enviar pacotes
+
+    ps2_cmd(0xAE); // liga teclado
+    ps2_cmd(0xA8); // liga mouse
+    if !mouse_write(0xF6) || !mouse_write(0xF4) {
+        crate::serial_println!("[ps2] mouse não respondeu");
+    }
+    ps2_flush();
+    *MOUSE_PACKET.lock() = ([0; 3], 0);
 }
 
 static MOUSE_PACKET: Mutex<([u8; 3], usize)> = Mutex::new(([0; 3], 0));
@@ -282,6 +318,7 @@ extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFr
 // ---- Exceções ---------------------------------------------------------------
 
 pub fn reboot() -> ! {
+    crate::serial_println!("[sys] reiniciando");
     unsafe {
         Port::<u8>::new(0x64).write(0xFE);
     }
@@ -292,6 +329,7 @@ pub fn reboot() -> ! {
 
 /// Desliga a máquina (QEMU/Bochs). Se não funcionar, só para a CPU.
 pub fn shutdown() -> ! {
+    crate::serial_println!("[sys] desligando");
     unsafe {
         Port::<u16>::new(0x604).write(0x2000); // QEMU (q35/piix com ACPI)
         Port::<u16>::new(0xB004).write(0x2000); // QEMU antigo / Bochs
@@ -545,6 +583,30 @@ fn handle_scancode(sc: u8) {
         return;
     }
     if ctrl || alt {
+        return;
+    }
+
+    // Teclado numérico (com Num Lock ligado, que é o padrão do QEMU/BIOS).
+    let keypad = match code {
+        0x47 => Some(b'7'),
+        0x48 => Some(b'8'),
+        0x49 => Some(b'9'),
+        0x4A => Some(b'-'),
+        0x4B => Some(b'4'),
+        0x4C => Some(b'5'),
+        0x4D => Some(b'6'),
+        0x4E => Some(b'+'),
+        0x4F => Some(b'1'),
+        0x50 => Some(b'2'),
+        0x51 => Some(b'3'),
+        0x52 => Some(b'0'),
+        0x53 => Some(if LAYOUT_ABNT2.load(Ordering::Relaxed) { b',' } else { b'.' }),
+        0x37 => Some(b'*'),
+        0x7E => Some(b'.'), // ponto extra do teclado numérico ABNT2
+        _ => None,
+    };
+    if let Some(c) = keypad {
+        emit_char(c);
         return;
     }
 

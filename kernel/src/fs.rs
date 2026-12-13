@@ -14,30 +14,46 @@ impl RamFs {
         }
     }
 
-    pub fn touch(&mut self, name: &str) -> Result<(), &'static str> {
+    /// Confere se `name` pode ser criado/gravado com `len` bytes, respeitando os limites
+    /// do NMONFS1. Antes isso só era checado no `save`: dava para criar 17 arquivos ou um
+    /// nome gigante, e daí em diante todo salvamento (inclusive o Ctrl+S do Notas) falhava.
+    fn check(&self, name: &str, len: usize) -> Result<(), &'static str> {
         if name.is_empty() {
-            return Err("EMPTY NAME");
+            return Err("nome vazio");
         }
-        self.files.entry(String::from(name)).or_insert_with(Vec::new);
+        if name.len() > FS_NAME_MAX {
+            return Err("nome muito longo (máx. 32)");
+        }
+        if name.contains('/') || name.chars().any(|c| c.is_control()) {
+            return Err("nome inválido");
+        }
+        if len > FS_MAX_FILE_BYTES {
+            return Err("arquivo grande demais (máx. 2048 bytes)");
+        }
+        if !self.files.contains_key(name) && self.files.len() >= FS_MAX_FILES {
+            return Err("limite de 16 arquivos atingido");
+        }
+        Ok(())
+    }
+
+    pub fn touch(&mut self, name: &str) -> Result<(), &'static str> {
+        let len = self.files.get(name).map_or(0, |v| v.len());
+        self.check(name, len)?;
+        self.files.entry(String::from(name)).or_default();
         Ok(())
     }
 
     pub fn write(&mut self, name: &str, data: &str) -> Result<usize, &'static str> {
-        if name.is_empty() {
-            return Err("EMPTY NAME");
-        }
-        let bytes = data.as_bytes().to_vec();
-        let len = bytes.len();
-        self.files.insert(String::from(name), bytes);
-        Ok(len)
+        self.check(name, data.len())?;
+        self.files.insert(String::from(name), data.as_bytes().to_vec());
+        Ok(data.len())
     }
 
     #[allow(dead_code)]
     pub fn append(&mut self, name: &str, data: &str) -> Result<usize, &'static str> {
-        if name.is_empty() {
-            return Err("EMPTY NAME");
-        }
-        let entry = self.files.entry(String::from(name)).or_insert_with(Vec::new);
+        let cur = self.files.get(name).map_or(0, |v| v.len());
+        self.check(name, cur + data.len())?;
+        let entry = self.files.entry(String::from(name)).or_default();
         entry.extend_from_slice(data.as_bytes());
         Ok(entry.len())
     }
@@ -78,7 +94,7 @@ pub fn cat(name: &str) -> Result<String, &'static str> {
     let guard = RAMFS.lock();
     match guard.read(name) {
         Some(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        None => Err("NOT FOUND"),
+        None => Err("arquivo não encontrado"),
     }
 }
 
@@ -86,7 +102,7 @@ pub fn rm(name: &str) -> Result<(), &'static str> {
     if RAMFS.lock().remove(name) {
         Ok(())
     } else {
-        Err("NOT FOUND")
+        Err("arquivo não encontrado")
     }
 }
 
@@ -112,14 +128,14 @@ pub fn save_to_disk() -> Result<usize, &'static str> {
     // Valida tudo antes de escrever qualquer setor; antes, arquivos extras,
     // nomes longos e dados além de 2 KiB eram descartados/cortados em silêncio.
     if snapshot.len() > FS_MAX_FILES {
-        return Err("TOO MANY FILES (MAX 16)");
+        return Err("limite de 16 arquivos atingido");
     }
     for (name, data) in &snapshot {
         if name.len() > FS_NAME_MAX {
-            return Err("NAME TOO LONG (MAX 32)");
+            return Err("nome muito longo (máx. 32)");
         }
         if data.len() > FS_MAX_FILE_BYTES {
-            return Err("FILE TOO BIG (MAX 2048B)");
+            return Err("arquivo grande demais (máx. 2048 bytes)");
         }
     }
 
@@ -163,11 +179,11 @@ pub fn load_from_disk() -> Result<usize, &'static str> {
     let mut super_sec = [0u8; 512];
     crate::disk::read_sector_lba28(FS_SUPER_LBA, &mut super_sec)?;
     if &super_sec[..8] != FS_MAGIC {
-        return Err("NO NMONFS IMAGE");
+        return Err("disco sem NMONFS1");
     }
     let count = u32::from_le_bytes([super_sec[8], super_sec[9], super_sec[10], super_sec[11]]) as usize;
     if count > FS_MAX_FILES {
-        return Err("BAD ENTRY COUNT");
+        return Err("tabela NMONFS1 corrompida");
     }
     let mut table_sectors = [[0u8; 512]; FS_TABLE_SECTORS];
     for (i, sec) in table_sectors.iter_mut().enumerate() {
@@ -196,12 +212,12 @@ pub fn load_from_disk() -> Result<usize, &'static str> {
             || size > (sec_cnt as usize) * 512
             || start_lba < FS_DATA_START_LBA
         {
-            return Err("CORRUPT ENTRY");
+            return Err("tabela NMONFS1 corrompida");
         }
 
         let mut data = Vec::with_capacity(size);
         for s_idx in 0..sec_cnt {
-            let lba = start_lba.checked_add(s_idx).ok_or("CORRUPT ENTRY")?;
+            let lba = start_lba.checked_add(s_idx).ok_or("tabela NMONFS1 corrompida")?;
             let mut sec = [0u8; 512];
             crate::disk::read_sector_lba28(lba, &mut sec)?;
             let remaining = size.saturating_sub(data.len());

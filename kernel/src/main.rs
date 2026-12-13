@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use bootloader_api::BootInfo;
 use bootloader_api::config::BootloaderConfig;
+use core::cell::Cell;
 use core::panic::PanicInfo;
 use gfx::{CHAR_H, CHAR_W, Canvas, Color, Rect, rgb};
 use interrupts::{Event, KeyEvent};
@@ -164,6 +165,8 @@ struct Os {
     history: Vec<String>,
     hist_idx: Option<usize>,
     scroll: usize,
+    /// Rolagem máxima calculada no último desenho (para PgUp não "passar do topo").
+    term_max_scroll: Cell<usize>,
 
     // Arquivos
     file_sel: usize,
@@ -174,6 +177,8 @@ struct Os {
     note_text: String,
     note_dirty: bool,
     note_msg: String,
+    note_scroll: usize,
+    note_max_scroll: Cell<usize>,
 
     // Instalador
     setup_step: u8,
@@ -359,6 +364,11 @@ fn content_rect(r: Rect) -> Rect {
 }
 
 impl Os {
+    /// O botão da barra de tarefas `i` cabe antes do indicador de teclado?
+    fn pill_visible(&self, i: usize) -> bool {
+        let p = self.pill_rect(i);
+        p.x + p.w <= self.layout_rect().x - 8
+    }
     fn taskbar_rect(&self) -> Rect {
         Rect::new(0, self.h - TASKBAR_H, self.w, TASKBAR_H)
     }
@@ -415,12 +425,15 @@ impl Os {
             history: Vec::new(),
             hist_idx: None,
             scroll: 0,
+            term_max_scroll: Cell::new(0),
             file_sel: 0,
             files_msg: String::new(),
             note_name: String::from("notas.txt"),
             note_text: String::new(),
             note_dirty: false,
             note_msg: String::new(),
+            note_scroll: 0,
+            note_max_scroll: Cell::new(0),
             setup_step: 0,
             setup_status: String::from("Pronto para instalar no disco ATA (primary slave)."),
             clock: rtc::now(),
@@ -625,6 +638,7 @@ impl Os {
         let rows = ((c.h - pad * 2) / line_h).max(1) as usize;
         let out_rows = rows.saturating_sub(input_lines.len()).max(1);
         let max_off = lines.len().saturating_sub(out_rows);
+        self.term_max_scroll.set(max_off);
         let off = self.scroll.min(max_off);
         let end = lines.len() - off;
         let start = end.saturating_sub(out_rows);
@@ -732,8 +746,15 @@ impl Os {
         };
         let mut x = c.x + 12;
         x += cv.text_bold(x, c.y + 9, &self.note_name, TEXT);
-        cv.text(x + 12, c.y + 9, &status, if self.note_dirty { T_WARN } else { MUTED });
-        let hint = "Ctrl+S salvar";
+        let st_color = if self.note_msg.starts_with("não salvo") {
+            T_ERR
+        } else if self.note_dirty {
+            T_WARN
+        } else {
+            MUTED
+        };
+        cv.text(x + 12, c.y + 9, &ellipsize(&status, c.w - (x - c.x) - 12 - 260), st_color);
+        let hint = "Ctrl+S salvar  PgUp/PgDn rolar";
         cv.text(c.x + c.w - 12 - text_w(hint), c.y + 9, hint, MUTED);
 
         let pad = 14;
@@ -742,16 +763,25 @@ impl Os {
         let cols = (area.w / CHAR_W).max(1) as usize;
         let lines = wrap(&self.note_text, cols);
         let rows = (area.h / line_h).max(1) as usize;
-        let start = lines.len().saturating_sub(rows);
+        let max_off = lines.len().saturating_sub(rows);
+        self.note_max_scroll.set(max_off);
+        let off = self.note_scroll.min(max_off);
+        let end = lines.len() - off;
+        let start = end.saturating_sub(rows);
         let mut y = area.y;
-        for l in &lines[start..] {
+        for l in &lines[start..end] {
             cv.text(area.x, y, l, TEXT);
             y += line_h;
+        }
+        if off > 0 {
+            let t = format!("rolado {} linhas - PgDn volta", off);
+            let t = ellipsize(&t, c.w - 24);
+            cv.text(c.x + c.w - 12 - text_w(&t), c.y + c.h - 22, &t, MUTED);
         }
         if self.note_text.is_empty() {
             cv.text(area.x, area.y, "Comece a digitar...", rgb(0xb0, 0xb6, 0xbf));
         }
-        if focused {
+        if focused && off == 0 {
             let last = lines.last().map(|s| s.as_str()).unwrap_or("");
             let cx = if self.note_text.is_empty() { area.x } else { area.x + text_w(last) };
             let cy = area.y + (lines.len().saturating_sub(start).max(1) as i32 - 1) * line_h;
@@ -855,7 +885,7 @@ impl Os {
 
         for (i, win) in self.wins.iter().enumerate() {
             let p = self.pill_rect(i);
-            if p.x + p.w > self.layout_rect().x - 8 {
+            if !self.pill_visible(i) {
                 break;
             }
             let is_focus = Some(i) == focused;
@@ -1121,23 +1151,23 @@ impl Os {
             self.note_name = name.clone();
             self.note_dirty = false;
             self.note_msg.clear();
+            self.note_scroll = 0;
             self.open(App::Notes);
         }
     }
 
     fn save_note(&mut self) {
-        let r = fs::write(&self.note_name.clone(), &self.note_text.clone()).and_then(|_| fs::save_to_disk());
-        match r {
-            Ok(_) => {
-                self.note_dirty = false;
-                self.note_msg = String::from("salvo no disco");
-            }
-            Err(e) => {
-                // mesmo sem disco o arquivo fica na RAM
-                self.note_dirty = false;
-                self.note_msg = format!("salvo na RAM (disco: {})", e);
-            }
+        let name = self.note_name.clone();
+        if let Err(e) = fs::write(&name, &self.note_text.clone()) {
+            // não gravou nem na RAM: continua marcado como não salvo
+            self.note_msg = format!("não salvo: {}", e);
+            return;
         }
+        self.note_dirty = false;
+        self.note_msg = match fs::save_to_disk() {
+            Ok(_) => String::from("salvo no disco"),
+            Err(e) => format!("salvo só na RAM ({})", e),
+        };
     }
 
     /// Trata uma tecla. Devolve true se a tela precisa ser redesenhada.
@@ -1195,23 +1225,26 @@ impl Os {
         match app {
             App::Terminal => self.terminal_key(ev),
             App::Notes => match ev {
-                KeyEvent::Char(c) => {
-                    if self.note_text.len() < MAX_NOTE {
-                        self.note_text.push(c as char);
+                KeyEvent::PageUp => self.note_scroll = (self.note_scroll + 5).min(self.note_max_scroll.get()),
+                KeyEvent::PageDown => self.note_scroll = self.note_scroll.saturating_sub(5),
+                KeyEvent::Char(_) | KeyEvent::Enter | KeyEvent::Tab => {
+                    let add: String = match ev {
+                        KeyEvent::Char(c) => String::from(c as char),
+                        KeyEvent::Enter => String::from("\n"),
+                        _ => String::from("    "),
+                    };
+                    self.note_scroll = 0;
+                    // limite em BYTES (o NMONFS1 guarda até 2048 bytes; "ç" ocupa 2)
+                    if self.note_text.len() + add.len() <= MAX_NOTE {
+                        self.note_text.push_str(&add);
                         self.note_dirty = true;
                         self.note_msg.clear();
+                    } else {
+                        self.note_msg = String::from("limite de 2048 bytes atingido");
                     }
                 }
-                KeyEvent::Enter => {
-                    self.note_text.push('\n');
-                    self.note_dirty = true;
-                    self.note_msg.clear();
-                }
-                KeyEvent::Tab => {
-                    self.note_text.push_str("    ");
-                    self.note_dirty = true;
-                }
                 KeyEvent::Backspace => {
+                    self.note_scroll = 0;
                     self.note_text.pop();
                     self.note_dirty = true;
                     self.note_msg.clear();
@@ -1266,7 +1299,7 @@ impl Os {
 
     fn terminal_key(&mut self, ev: KeyEvent) {
         match ev {
-            KeyEvent::PageUp => self.scroll += 5,
+            KeyEvent::PageUp => self.scroll = (self.scroll + 5).min(self.term_max_scroll.get()),
             KeyEvent::PageDown => self.scroll = self.scroll.saturating_sub(5),
             KeyEvent::ClearScreen => {
                 self.term_logs.clear();
@@ -1375,7 +1408,7 @@ impl Os {
                 return;
             }
             for i in 0..self.wins.len() {
-                if self.pill_rect(i).contains(x, y) {
+                if self.pill_visible(i) && self.pill_rect(i).contains(x, y) {
                     let id = self.wins[i].id;
                     if self.focused() == Some(i) {
                         self.wins[i].minimized = true;

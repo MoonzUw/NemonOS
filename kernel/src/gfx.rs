@@ -34,7 +34,12 @@ impl Rect {
         let y0 = self.y.max(o.y);
         let x1 = (self.x + self.w).min(o.x + o.w);
         let y1 = (self.y + self.h).min(o.y + o.h);
-        Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        if x1 <= x0 || y1 <= y0 {
+            // Vazio. Antes devolvia largura 0 mas com x/y fora da tela, e o fatiamento
+            // `px[start..start]` estourava (panic ao arrastar janela para a borda direita).
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 }
 
@@ -177,11 +182,57 @@ impl Canvas {
         }
     }
 
-    /// Sombra suave em volta de um retângulo.
+    /// Sombra suave em volta de um retângulo arredondado.
+    ///
+    /// Só a faixa em volta é calculada: o interior vai ser coberto pela janela. A versão
+    /// anterior misturava `size` retângulos do tamanho da janela inteira (milhões de
+    /// pixels por janela) e era a parte mais lenta do redesenho.
     pub fn shadow(&mut self, r: Rect, rad: i32, size: i32) {
-        for i in (1..=size).rev() {
-            let a = (40 * (size - i + 1) / size / 2) as u32;
-            self.round_rect_blend(Rect::new(r.x - i, r.y - i + size / 2, r.w + i * 2, r.h + i * 2), rad + i, 0, a);
+        const MAX_A: i32 = 72;
+        let size = size.clamp(1, 32);
+        let rad = rad.clamp(0, 12);
+        let oy = size / 3; // sombra levemente para baixo
+        let reach = size + rad;
+        let reach2 = reach * reach;
+        // alpha por distância ao quadrado (até 44^2 < 2048)
+        let mut table = [0u8; 2048];
+        let mut d = 0;
+        for (d2, slot) in table.iter_mut().enumerate().take(reach2 as usize) {
+            while (d + 1) * (d + 1) <= d2 as i32 {
+                d += 1;
+            }
+            let edge = d - rad;
+            let a = if edge <= 0 { MAX_A } else { MAX_A * (size - edge) * (size - edge) / (size * size) };
+            *slot = a.max(0) as u8;
+        }
+
+        let (cx0, cx1) = (r.x + rad, r.x + r.w - 1 - rad);
+        let (cy0, cy1) = (r.y + oy + rad, r.y + r.h - 1 + oy - rad);
+        let ys = (r.y + oy - size).max(self.clip.y);
+        let ye = (r.y + r.h + oy + size).min(self.clip.y + self.clip.h);
+        let xs = (r.x - size).max(self.clip.x);
+        let xe = (r.x + r.w + size).min(self.clip.x + self.clip.w);
+        let (skip0, skip1) = (r.x + rad, r.x + r.w - rad);
+        for y in ys..ye {
+            let inner_row = y >= r.y + rad && y < r.y + r.h - rad;
+            let dy = (cy0 - y).max(y - cy1).max(0);
+            let mut x = xs;
+            while x < xe {
+                if inner_row && x >= skip0 && x < skip1 {
+                    x = skip1;
+                    continue;
+                }
+                let dx = (cx0 - x).max(x - cx1).max(0);
+                let d2 = dx * dx + dy * dy;
+                if d2 < reach2 {
+                    let a = table[d2 as usize] as u32;
+                    if a > 0 {
+                        let i = (y * self.w + x) as usize;
+                        self.px[i] = mix(self.px[i], 0, a);
+                    }
+                }
+                x += 1;
+            }
         }
     }
 
