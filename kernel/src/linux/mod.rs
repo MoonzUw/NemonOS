@@ -11,9 +11,11 @@
 //! - páginas sob demanda: `mmap`, `brk` e a pilha só ganham memória quando são tocadas;
 //! - `fork` "estilo DOS": o filho roda até o fim e só então o pai continua (com o
 //!   `wait4` já pronto). Isso basta para shells (fork + exec + wait) e pipes `a | b`;
-//! - sem threads e sem entrega de sinais (por enquanto). `execve` funciona.
+//! - threads de verdade (pthreads): escalonador preemptivo e futex, veja `sched.rs`;
+//! - sem entrega de sinais (por enquanto). `execve` funciona.
 
 pub mod elf;
+pub mod sched;
 pub mod syscalls;
 pub mod vfs;
 
@@ -73,6 +75,11 @@ pub struct Process {
     pub ppid: u64,
     /// Onde retomar este processo quando o filho dele terminar (fork).
     resume: Option<(SyscallFrame, u64, u64)>,
+    /// Threads do processo; `cur` é a que está na CPU.
+    pub threads: Vec<sched::Thread>,
+    pub cur: usize,
+    /// Tick em que a thread atual começou a fatia de tempo dela.
+    pub slice_start: u64,
 }
 
 /// Como o processo terminou.
@@ -187,6 +194,7 @@ fn enable_simd() {
         if has_xsave {
             cr4.insert(Cr4Flags::OSXSAVE);
         }
+        sched::set_has_xsave(has_xsave);
         Cr4::write(cr4);
         // x87/SSE sempre e, se existir, AVX (registradores YMM).
         core::arch::asm!("fninit");
@@ -325,32 +333,6 @@ unsafe extern "C" fn exit_to_kernel_raw(code: i64) -> ! {
     );
 }
 
-/// Volta para ring 3 com os registradores de `frame` e a pilha `rsp` (via sysret).
-/// Usada para retomar o pai quando o filho termina.
-#[unsafe(naked)]
-unsafe extern "C" fn resume_user_raw(frame: *const SyscallFrame, rsp: u64) -> ! {
-    naked_asm!(
-        "cli",
-        "mov rax, [rdi + 0]",
-        "mov rdx, [rdi + 24]",
-        "mov r10, [rdi + 32]",
-        "mov r8, [rdi + 40]",
-        "mov r9, [rdi + 48]",
-        "mov rbx, [rdi + 56]",
-        "mov rbp, [rdi + 64]",
-        "mov r12, [rdi + 72]",
-        "mov r13, [rdi + 80]",
-        "mov r14, [rdi + 88]",
-        "mov r15, [rdi + 96]",
-        "mov r11, [rdi + 104]",
-        "mov rcx, [rdi + 112]",
-        "mov rsp, rsi",
-        "mov rsi, [rdi + 16]",
-        "mov rdi, [rdi + 8]",
-        "sysretq",
-    );
-}
-
 fn encode(e: Exit) -> i64 {
     match e {
         Exit::Code(c) => (c & 0xff) as i64,
@@ -368,36 +350,19 @@ pub fn exit_process(e: Exit) -> ! {
             child.destroy();
             ZOMBIES.push((child.ppid, child.pid, e));
             set_l4_0(parent.l3 | PTE_P | PTE_W | PTE_U);
-            let (mut frame, rsp, fs) = parent.resume.take().unwrap();
-            frame.rax = child.pid;
-            Msr::new(MSR_FS_BASE).write(fs);
+            let (frame, rsp, _fs) = parent.resume.take().unwrap();
+            let mut ctx = sched::TrapFrame::from_syscall(&frame, rsp);
+            ctx.rax = child.pid;
+            // FS e SSE/AVX da thread do pai que chamou o fork (o filho mexeu neles).
+            sched::me(&mut parent).load_cpu();
+            parent.slice_start = crate::interrupts::ticks();
             drop(child);
             CURRENT = Some(parent);
-            // Guarda o frame num lugar fixo: a pilha atual vai ser abandonada.
-            RESUME_FRAME = frame;
-            resume_user_raw(core::ptr::addr_of!(RESUME_FRAME), rsp)
+            sched::resume(ctx)
         }
         exit_to_kernel_raw(encode(e))
     }
 }
-
-static mut RESUME_FRAME: SyscallFrame = SyscallFrame {
-    rax: 0,
-    rdi: 0,
-    rsi: 0,
-    rdx: 0,
-    r10: 0,
-    r8: 0,
-    r9: 0,
-    rbx: 0,
-    rbp: 0,
-    r12: 0,
-    r13: 0,
-    r14: 0,
-    r15: 0,
-    r11: 0,
-    rcx: 0,
-};
 
 /// Ctrl+C: encerra todos os processos desta execução de uma vez.
 pub fn abort_all(sig: i32) -> ! {
@@ -437,6 +402,9 @@ pub fn fork(frame: &SyscallFrame, child_stack: u64) -> Result<u64, &'static str>
             pid: NEXT_PID,
             ppid: parent.pid,
             resume: None,
+            threads: vec![sched::Thread::new(NEXT_PID)],
+            cur: 0,
+            slice_start: crate::interrupts::ticks(),
         });
         if !parent.copy_pages_to(&mut child) {
             child.destroy();
@@ -445,6 +413,8 @@ pub fn fork(frame: &SyscallFrame, child_stack: u64) -> Result<u64, &'static str>
         let fs = Msr::new(MSR_FS_BASE).read();
         let rsp = if child_stack != 0 { child_stack } else { USER_RSP };
         parent.resume = Some((*frame, USER_RSP, fs));
+        // Só a thread que chamou o fork existe no filho (como no Linux).
+        sched::me(parent).save_cpu();
         let pid = child.pid;
         PARENTS.push(CURRENT.take().unwrap());
         CURRENT = Some(child);
@@ -464,6 +434,18 @@ pub fn write_output(data: &[u8]) {
             OUTPUT_CUT.store(true, Ordering::Relaxed);
         }
         OUTPUT.extend_from_slice(&data[..data.len().min(room)]);
+    }
+}
+
+pub fn user_rsp() -> u64 {
+    unsafe { USER_RSP }
+}
+
+/// Próximo pid/tid livre.
+pub fn new_pid() -> u64 {
+    unsafe {
+        NEXT_PID += 1;
+        NEXT_PID
     }
 }
 
@@ -711,14 +693,6 @@ pub fn fault_kill(sig: i32, what: &str, addr: Option<u64>, rip: u64) -> ! {
     exit_process(Exit::Signal(sig))
 }
 
-/// Chamado pelo timer quando ele interrompe código de ring 3 (já com EOI enviado).
-pub fn on_timer_from_user() {
-    if KILL_REQUEST.load(Ordering::Relaxed) {
-        write_output(b"^C\n");
-        abort_all(SIGINT);
-    }
-}
-
 // ---- Executar um programa -----------------------------------------------------------
 
 fn std_fds() -> Vec<Option<FileRef>> {
@@ -753,6 +727,9 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         pid: 100,
         ppid: 1,
         resume: None,
+        threads: vec![sched::Thread::new(100)],
+        cur: 0,
+        slice_start: crate::interrupts::ticks(),
     });
     unsafe {
         CURRENT = Some(proc);
@@ -807,7 +784,14 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
     unsafe { Msr::new(MSR_FS_BASE).write(0) };
     KILL_REQUEST.store(false, Ordering::Relaxed);
 
-    crate::serial_println!("[linux] memória livre depois: {} KB", memory::stats().0 / 1024);
+    let (spawns, preempts, blocks) = sched::take_stats();
+    crate::serial_println!(
+        "[linux] memória livre depois: {} KB; threads criadas {}, trocas pelo timer {}, bloqueios {}",
+        memory::stats().0 / 1024,
+        spawns,
+        preempts,
+        blocks
+    );
     let exit = if code < 0 { Exit::Signal((-code) as i32) } else { Exit::Code(code as i32) };
     #[allow(static_mut_refs)]
     let output = unsafe { core::mem::take(&mut OUTPUT) };

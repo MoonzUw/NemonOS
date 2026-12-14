@@ -5,6 +5,7 @@
 //! saber o que falta implementar para um programa novo.
 
 use super::vfs::{self, Kind, OpenFile};
+use super::sched::{self, State};
 use super::{Exit, FileRef, Process, SyscallFrame, current};
 use crate::memory::PAGE;
 use alloc::rc::Rc;
@@ -61,7 +62,7 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
     let nr = f.rax;
     let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
     let r = match nr {
-        0 => sys_read(a[0], a[1], a[2]),
+        0 => sys_read(f, a[0], a[1], a[2]),
         1 => sys_write(a[0], a[1], a[2]),
         2 => sys_openat(AT_FDCWD as u64, a[0], a[1], a[2]),
         3 => sys_close(a[0]),
@@ -79,24 +80,26 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         19 => sys_readv(a[0], a[1], a[2]),
         20 => sys_writev(a[0], a[1], a[2]),
         21 => sys_faccessat(AT_FDCWD as u64, a[0]),
-        24 => Ok(0), // sched_yield
+        24 => sys_yield(f),
         28 => Ok(0), // madvise
         32 => sys_dup(a[0], 0),
         33 => sys_dup2(a[0], a[1]),
-        35 => sys_nanosleep(a[0]),
+        35 => sys_nanosleep(f, a[0]),
         40 => sys_sendfile(a[0], a[1], a[2], a[3]),
-        39 | 186 => Ok(current().pid), // getpid, gettid
+        39 => Ok(current().pid),
+        186 => Ok(sched::me(current()).tid), // gettid
         56 => sys_clone(f, a[0], a[1], a[2], a[3], a[4]),
         57 | 58 => sys_clone(f, 17, 0, 0, 0, 0), // fork, vfork
         59 => sys_execve(f, a[0], a[1], a[2]),
+        60 if sched::live_threads(current()) > 1 => sched::exit_thread(), // só esta thread
         60 | 231 => {
             flush_all();
             super::exit_process(Exit::Code(a[0] as i32))
         }
         61 => sys_wait4(a[0] as i64, a[1], a[2]),
         62 => sys_kill(a[0], a[1]),
-        200 => sys_kill(current().pid, a[1]), // tkill
-        234 => sys_kill(a[1], a[2]),     // tgkill
+        200 => sys_tkill(a[0], a[1]),
+        234 => sys_tkill(a[1], a[2]),
         63 => sys_uname(a[0]),
         72 => sys_fcntl(a[0], a[1], a[2]),
         74 | 75 => Ok(0), // fsync, fdatasync
@@ -123,13 +126,17 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         158 => sys_arch_prctl(a[0], a[1]),
         160 => Ok(0), // setrlimit
         201 => sys_time(a[0]),
-        202 => sys_futex(a[0], a[1], a[2]),
+        202 => sys_futex(f, a[0], a[1], a[2], a[3], a[4], a[5]),
         204 => sys_sched_getaffinity(a[1], a[2]),
         217 => sys_getdents64(a[0], a[1], a[2]),
-        218 => Ok(current().pid), // set_tid_address -> tid
+        218 => {
+            let t = sched::me(current());
+            t.clear_tid = a[0];
+            Ok(t.tid)
+        }
         228 => sys_clock_gettime(a[0], a[1]),
         229 => sys_clock_getres(a[1]),
-        230 => sys_clock_nanosleep(a[0], a[1], a[2]),
+        230 => sys_clock_nanosleep(f, a[0], a[1], a[2]),
         257 => sys_openat(a[0], a[1], a[2], a[3]),
         262 => sys_newfstatat(a[0], a[1], a[2], a[3]),
         263 => sys_unlinkat(a[0], a[1], a[2]),
@@ -276,8 +283,8 @@ fn read_into(f: &mut OpenFile, buf: &mut [u8], at: Option<u64>) -> R {
         Kind::Dir { .. } => return Err(EISDIR),
         Kind::PipeRead(pipe) => {
             let mut q = pipe.borrow_mut();
-            let n = q.len().min(buf.len());
-            for (i, b) in q.drain(..n).enumerate() {
+            let n = q.data.len().min(buf.len());
+            for (i, b) in q.data.drain(..n).enumerate() {
                 buf[i] = b;
             }
             return Ok(n as u64);
@@ -323,24 +330,37 @@ fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
         Kind::Dir { .. } => return Err(EISDIR),
         Kind::PipeWrite(pipe) => {
             let mut q = pipe.borrow_mut();
-            if q.len() + data.len() > PIPE_MAX {
+            if q.data.len() + data.len() > PIPE_MAX {
                 // Quem lê só roda depois que quem escreve termina; um escritor sem fim
                 // (ex.: `yes | head`) ganharia memória para sempre. Como no Linux quando
                 // o leitor fecha o pipe: SIGPIPE.
                 drop(q);
                 super::exit_process(Exit::Signal(SIGPIPE));
             }
-            q.extend(data.iter().copied());
+            q.data.extend(data.iter().copied());
         }
         _ => return Err(EBADF),
     }
     Ok(data.len() as u64)
 }
 
-fn sys_read(fd: u64, buf: u64, len: u64) -> R {
+fn sys_read(frame: &SyscallFrame, fd: u64, buf: u64, len: u64) -> R {
     let p = current();
     let f = get_fd(p, fd)?;
     let b = user_buf(p, buf, len)?;
+    // Pipe vazio com alguém que ainda pode escrever (outra thread deste processo):
+    // espera um tick e tenta a syscall de novo.
+    let wait = match &f.borrow().kind {
+        Kind::PipeRead(pipe) => {
+            let q = pipe.borrow();
+            q.data.is_empty() && q.writers > 0 && len > 0 && sched::others_alive(p)
+        }
+        _ => false,
+    };
+    if wait {
+        drop(f);
+        sched::block_restart(frame, State::Sleep(crate::interrupts::ticks() + 1));
+    }
     read_into(&mut f.borrow_mut(), b, None)
 }
 
@@ -739,12 +759,93 @@ fn sys_arch_prctl(code: u64, addr: u64) -> R {
     }
 }
 
-fn sys_futex(_uaddr: u64, op: u64, _val: u64) -> R {
-    // Só existe uma thread: ninguém para acordar e nada para esperar.
-    match op & 0x7f {
-        0 | 9 => Err(EAGAIN), // FUTEX_WAIT
-        _ => Ok(0),
+/// futex: a base de mutexes, condições e pthread_join da glibc.
+fn sys_futex(f: &SyscallFrame, uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> R {
+    let p = current();
+    let cmd = op & 0x7f; // tira FUTEX_PRIVATE_FLAG (128) e FUTEX_CLOCK_REALTIME (256)
+    let val = val as u32;
+    match cmd {
+        0 | 9 => {
+            // FUTEX_WAIT / FUTEX_WAIT_BITSET
+            let cur = sched::get_u32(p, uaddr).ok_or(EFAULT)?;
+            if cur != val {
+                return Err(EAGAIN);
+            }
+            let deadline = if timeout == 0 {
+                None
+            } else {
+                let (s, ns) = (get_u64(p, timeout)?, get_u64(p, timeout + 8)?);
+                let now = crate::interrupts::ticks();
+                if cmd == 0 {
+                    Some(now + ticks_of(s, ns)) // relativo
+                } else {
+                    // absoluto, no relógio pedido
+                    let (cs, cns) = clock(if op & 256 != 0 { 0 } else { 1 });
+                    Some(now + ticks_of(s, ns).saturating_sub(ticks_of(cs, cns)))
+                }
+            };
+            sched::block(f, State::Futex { addr: uaddr, deadline }, 0)
+        }
+        1 | 10 => Ok(sched::futex_wake(p, uaddr, val as u64)), // FUTEX_WAKE(_BITSET)
+        3 | 4 => {
+            // FUTEX_REQUEUE / FUTEX_CMP_REQUEUE (val2 vem no lugar do timeout)
+            if cmd == 4 && sched::get_u32(p, uaddr).ok_or(EFAULT)? != val3 as u32 {
+                return Err(EAGAIN);
+            }
+            let woken = sched::futex_wake(p, uaddr, val as u64);
+            let moved = sched::futex_requeue(p, uaddr, uaddr2, timeout);
+            Ok(woken + if cmd == 4 { moved } else { 0 })
+        }
+        5 => {
+            // FUTEX_WAKE_OP: opera em *uaddr2, acorda em uaddr e, se a condição valer, em uaddr2
+            let old = sched::get_u32(p, uaddr2).ok_or(EFAULT)?;
+            let mut opn = ((val3 >> 28) & 0xf) as u32;
+            let cmp = (val3 >> 24) & 0xf;
+            let sext12 = |v: u64| (((v & 0xfff) as i32) << 20) >> 20;
+            let mut oparg = sext12(val3 >> 12) as u32;
+            let cmparg = sext12(val3);
+            if opn & 8 != 0 {
+                oparg = 1u32.wrapping_shl(oparg);
+                opn &= 7;
+            }
+            let new = match opn {
+                0 => oparg,
+                1 => old.wrapping_add(oparg),
+                2 => old | oparg,
+                3 => old & !oparg,
+                4 => old ^ oparg,
+                _ => return Err(ENOSYS),
+            };
+            user_buf(p, uaddr2, 4)?.copy_from_slice(&new.to_le_bytes());
+            let o = old as i32;
+            let hit = match cmp {
+                0 => o == cmparg,
+                1 => o != cmparg,
+                2 => o < cmparg,
+                3 => o <= cmparg,
+                4 => o > cmparg,
+                5 => o >= cmparg,
+                _ => return Err(ENOSYS),
+            };
+            let mut n = sched::futex_wake(p, uaddr, val as u64);
+            if hit {
+                n += sched::futex_wake(p, uaddr2, timeout);
+            }
+            Ok(n)
+        }
+        _ => {
+            crate::serial_println!("[linux] futex op não suportada: {}", op);
+            Err(ENOSYS)
+        }
     }
+}
+
+fn sys_yield(f: &SyscallFrame) -> R {
+    let p = current();
+    if sched::others_alive(p) {
+        sched::block(f, State::Ready, 0);
+    }
+    Ok(0)
 }
 
 // ---- Sinais (ainda sem entrega de sinais) -------------------------------------------------
@@ -761,6 +862,19 @@ fn sys_rt_sigprocmask(old: u64, size: u64) -> R {
         user_buf(current(), old, size.min(128))?.fill(0);
     }
     Ok(0)
+}
+
+/// tkill/tgkill para uma thread. Sem entrega de sinais ainda: os sinais "de tempo real"
+/// (>= 32, usados internamente pela glibc) são ignorados, os outros encerram o processo.
+fn sys_tkill(tid: u64, sig: u64) -> R {
+    let p = current();
+    if !p.threads.iter().any(|t| t.tid == tid && t.state != State::Dead) {
+        return Err(ESRCH);
+    }
+    if sig >= 32 {
+        return Ok(0);
+    }
+    sys_kill(p.pid, sig)
 }
 
 /// Sinal para o próprio processo (ex.: abort() manda SIGABRT): termina com o sinal.
@@ -853,33 +967,26 @@ fn sys_time(t: u64) -> R {
     Ok(s)
 }
 
-/// Dorme até o tick `until` com as interrupções ligadas (o Ctrl+C continua funcionando).
-fn sleep_until(until: u64) -> R {
-    x86_64::instructions::interrupts::enable();
-    while crate::interrupts::ticks() < until {
-        if super::kill_requested() {
-            x86_64::instructions::interrupts::disable();
-            super::write_output(b"^C\n");
-            super::abort_all(super::SIGINT);
-        }
-        x86_64::instructions::hlt();
-    }
-    x86_64::instructions::interrupts::disable();
-    Ok(0)
-}
-
 fn ticks_of(s: u64, ns: u64) -> u64 {
     let hz = crate::interrupts::TICK_HZ;
     s.saturating_mul(hz).saturating_add(ns.div_ceil(1_000_000_000 / hz))
 }
 
-fn sys_nanosleep(req: u64) -> R {
-    let p = current();
-    let (s, ns) = (get_u64(p, req)?, get_u64(p, req + 8)?);
-    sleep_until(crate::interrupts::ticks() + ticks_of(s, ns))
+/// Dorme: a thread sai da CPU e as outras rodam (o Ctrl+C continua funcionando).
+fn sleep_until(f: &SyscallFrame, until: u64) -> R {
+    if until <= crate::interrupts::ticks() {
+        return Ok(0);
+    }
+    sched::block(f, State::Sleep(until), 0)
 }
 
-fn sys_clock_nanosleep(id: u64, flags: u64, req: u64) -> R {
+fn sys_nanosleep(f: &SyscallFrame, req: u64) -> R {
+    let p = current();
+    let (s, ns) = (get_u64(p, req)?, get_u64(p, req + 8)?);
+    sleep_until(f, crate::interrupts::ticks() + ticks_of(s, ns))
+}
+
+fn sys_clock_nanosleep(f: &SyscallFrame, id: u64, flags: u64, req: u64) -> R {
     let p = current();
     let (s, ns) = (get_u64(p, req)?, get_u64(p, req + 8)?);
     if flags & 1 != 0 {
@@ -887,9 +994,9 @@ fn sys_clock_nanosleep(id: u64, flags: u64, req: u64) -> R {
         let (cs, cns) = clock(id);
         let now = ticks_of(cs, cns);
         let target = ticks_of(s, ns);
-        sleep_until(crate::interrupts::ticks() + target.saturating_sub(now))
+        sleep_until(f, crate::interrupts::ticks() + target.saturating_sub(now))
     } else {
-        sleep_until(crate::interrupts::ticks() + ticks_of(s, ns))
+        sleep_until(f, crate::interrupts::ticks() + ticks_of(s, ns))
     }
 }
 
@@ -985,18 +1092,25 @@ fn sys_getrandom(buf: u64, len: u64) -> R {
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x10000;
-const CLONE_SETTLS: u64 = 0x80000;
-const CLONE_PARENT_SETTID: u64 = 0x100000;
-const CLONE_CHILD_SETTID: u64 = 0x1000000;
+use sched::{CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_SETTLS};
 
 fn sys_clone(f: &mut SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
-    if flags & CLONE_THREAD != 0 || (flags & CLONE_VM != 0 && stack == 0) {
-        // Threads de verdade ainda não existem.
-        return Err(ENOSYS);
+    if flags & CLONE_THREAD != 0 {
+        // pthread_create: nova thread no mesmo processo.
+        if flags & CLONE_VM == 0 {
+            return Err(EINVAL);
+        }
+        return sched::spawn_thread(f, flags, stack, ptid, ctid, tls);
+    }
+    if flags & CLONE_VM != 0 && stack == 0 {
+        return Err(EINVAL);
     }
     let pid = super::fork(f, stack).map_err(|_| ENOMEM)?;
     // Agora estamos no filho.
     let p = current();
+    if flags & sched::CLONE_CHILD_CLEARTID != 0 {
+        sched::me(p).clear_tid = ctid;
+    }
     if flags & CLONE_SETTLS != 0 {
         unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(tls) };
     }
@@ -1030,9 +1144,10 @@ fn sys_wait4(pid: i64, status: u64, options: u64) -> R {
 fn sys_pipe(fds: u64) -> R {
     let p = current();
     user_buf(p, fds, 8)?;
-    let pipe: vfs::Pipe = Rc::new(RefCell::new(alloc::collections::VecDeque::new()));
+    let pipe: vfs::Pipe = Rc::new(RefCell::new(vfs::PipeBuf::default()));
     let mk = |kind| Rc::new(RefCell::new(OpenFile { kind, path: String::from("pipe:"), offset: 0, flags: vfs::O_RDWR }));
     let r = alloc_fd(p, mk(Kind::PipeRead(pipe.clone())), 0)?;
+    pipe.borrow_mut().writers += 1;
     let w = match alloc_fd(p, mk(Kind::PipeWrite(pipe)), 0) {
         Ok(w) => w,
         Err(e) => {
@@ -1087,6 +1202,14 @@ fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> R {
     }
     flush_all();
     p.exe = full.clone();
+    // execve num processo com várias threads: só a que chamou sobrevive (com o tid = pid).
+    let me_idx = p.cur;
+    let mut t = p.threads.swap_remove(me_idx);
+    t.tid = p.pid;
+    t.clear_tid = 0;
+    p.threads.clear();
+    p.threads.push(t);
+    p.cur = 0;
     match super::elf::load(p, img.as_slice(), &full, &argv, &envp) {
         Ok((entry, sp)) => {
             unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(0) };

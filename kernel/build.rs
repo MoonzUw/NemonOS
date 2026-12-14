@@ -69,6 +69,20 @@ fn build_userland() {
     }
     println!("cargo:rerun-if-env-changed=NEMONOS_BUSYBOX");
 
+    // Teste de threads (pthreads), dinâmico: não depende da libc estática.
+    let threads = out.join("threads");
+    let ok = Command::new(&cc)
+        .args(["-O2", "-pthread", "-o"])
+        .arg(&threads)
+        .arg(dir.join("threads.c"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        files.push((String::from("threads"), threads));
+    } else {
+        println!("cargo:warning=userland: não consegui compilar threads.c");
+    }
+
     // Mesmo programa, mas dinâmico (usa ld.so + libc.so + libm.so do computador).
     let teste_dyn = out.join("teste-dyn");
     let ok = Command::new(&cc)

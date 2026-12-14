@@ -216,7 +216,11 @@ pub fn init() {
         idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
         idt.x87_floating_point.set_handler_fn(x87_handler);
         idt.simd_floating_point.set_handler_fn(simd_handler);
-        idt[InterruptIndex::Timer as u8].set_handler_fn(timer_interrupt_handler);
+        // O timer tem um stub próprio que salva todos os registradores: é ele que troca
+        // de thread nos programas Linux (veja linux/sched.rs).
+        unsafe {
+            idt[InterruptIndex::Timer as u8].set_handler_addr(x86_64::VirtAddr::new(crate::linux::sched::timer_entry as *const () as u64));
+        }
         idt[InterruptIndex::Keyboard as u8].set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Mouse as u8].set_handler_fn(mouse_interrupt_handler);
         let static_idt: &'static InterruptDescriptorTable = alloc::boxed::Box::leak(idt);
@@ -489,14 +493,15 @@ extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame,
     }
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFrame) {
+/// Chamado pelo stub `timer_entry` com todos os registradores salvos em `frame`.
+pub extern "C" fn timer_tick(frame: &mut crate::linux::sched::TrapFrame) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer as u8);
     }
-    // Programa Linux rodando: é aqui que o Ctrl+C consegue interrompê-lo.
-    if from_user(&stack_frame) {
-        crate::linux::on_timer_from_user();
+    // Programa Linux em ring 3: Ctrl+C, sleeps vencidos e troca de thread.
+    if frame.cs & 3 == 3 {
+        crate::linux::sched::on_timer_user(frame);
     }
 }
 

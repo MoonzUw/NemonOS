@@ -1,0 +1,525 @@
+//! Threads e escalonador.
+//!
+//! Todas as threads de um processo dividem o mesmo espaço de endereçamento; cada uma tem
+//! os próprios registradores, a própria base de TLS (FS) e o próprio estado de SSE/AVX.
+//!
+//! - **Preempção**: o timer (1000 Hz) interrompe a thread em ring 3 e, a cada fatia de
+//!   `SLICE` ms, troca para a próxima pronta (round robin). A troca é feita trocando o
+//!   conteúdo do `TrapFrame` que o stub do timer empilhou: o `iretq` volta já na outra.
+//! - **Bloqueio**: `futex`, `nanosleep`, `sched_yield` (e um `read` de pipe vazio)
+//!   guardam o estado da thread a partir do frame da syscall e pulam para outra thread.
+//! - **Ninguém pronto**: o kernel espera com `hlt` até um sleep/timeout vencer. Se todas
+//!   as threads esperam umas pelas outras sem prazo, é um deadlock: o processo é morto.
+
+use super::{Exit, Process, SyscallFrame, current};
+use alloc::boxed::Box;
+use core::arch::{asm, naked_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use x86_64::registers::model_specific::Msr;
+
+/// Fatia de tempo de cada thread, em ticks (ms).
+const SLICE: u64 = 10;
+pub const MAX_THREADS: usize = 128;
+const ETIMEDOUT: i64 = 110;
+const SIGKILL: i32 = 9;
+
+/// Registradores de uma thread em ring 3, na ordem em que o stub do timer empilha.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    // empilhados pela CPU
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl TrapFrame {
+    /// Estado de uma thread parada dentro de uma syscall (volta logo depois do `syscall`).
+    pub fn from_syscall(f: &SyscallFrame, rsp: u64) -> Self {
+        TrapFrame {
+            r15: f.r15,
+            r14: f.r14,
+            r13: f.r13,
+            r12: f.r12,
+            r11: f.r11,
+            r10: f.r10,
+            r9: f.r9,
+            r8: f.r8,
+            rbp: f.rbp,
+            rdi: f.rdi,
+            rsi: f.rsi,
+            rdx: f.rdx,
+            rcx: f.rcx,
+            rbx: f.rbx,
+            rax: f.rax,
+            rip: f.rcx,
+            cs: crate::gdt::USER_CODE as u64,
+            rflags: f.r11,
+            rsp,
+            ss: crate::gdt::USER_DATA as u64,
+        }
+    }
+
+    /// Garante que o `iretq` volta para ring 3 com interrupções ligadas.
+    fn sanitize(&mut self) {
+        self.cs = crate::gdt::USER_CODE as u64;
+        self.ss = crate::gdt::USER_DATA as u64;
+        // só flags aritméticas + DF do usuário; IF sempre ligado, IOPL 0, sem TF.
+        self.rflags = (self.rflags & 0x0CD5) | 0x202;
+    }
+}
+
+/// Área do XSAVE/FXSAVE (registradores x87, SSE e AVX).
+#[repr(C, align(64))]
+pub struct Fpu([u8; 4096]);
+
+static HAS_XSAVE: AtomicBool = AtomicBool::new(false);
+
+/// Estatísticas (aparecem na serial quando o programa termina).
+pub static PREEMPTS: AtomicU64 = AtomicU64::new(0);
+pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static SPAWNS: AtomicU64 = AtomicU64::new(0);
+
+/// Zera as estatísticas e devolve (threads criadas, trocas por timer, bloqueios).
+pub fn take_stats() -> (u64, u64, u64) {
+    (SPAWNS.swap(0, Ordering::Relaxed), PREEMPTS.swap(0, Ordering::Relaxed), BLOCKS.swap(0, Ordering::Relaxed))
+}
+
+pub fn set_has_xsave(v: bool) {
+    HAS_XSAVE.store(v, Ordering::Relaxed);
+}
+
+fn fpu_save(a: &mut Fpu) {
+    let p = a.0.as_mut_ptr();
+    unsafe {
+        if HAS_XSAVE.load(Ordering::Relaxed) {
+            asm!("xsave64 [{}]", in(reg) p, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+        } else {
+            asm!("fxsave64 [{}]", in(reg) p, options(nostack));
+        }
+    }
+}
+
+fn fpu_restore(a: &Fpu) {
+    let p = a.0.as_ptr();
+    unsafe {
+        if HAS_XSAVE.load(Ordering::Relaxed) {
+            asm!("xrstor64 [{}]", in(reg) p, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+        } else {
+            asm!("fxrstor64 [{}]", in(reg) p, options(nostack));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Running,
+    Ready,
+    /// Dormindo até o tick indicado.
+    Sleep(u64),
+    /// Esperando um FUTEX_WAKE no endereço (ou o prazo vencer).
+    Futex { addr: u64, deadline: Option<u64> },
+    Dead,
+}
+
+pub struct Thread {
+    pub tid: u64,
+    pub ctx: TrapFrame,
+    pub fs: u64,
+    pub fpu: Box<Fpu>,
+    /// `fpu` tem um estado salvo de verdade (só então pode ser restaurado).
+    pub fpu_valid: bool,
+    pub state: State,
+    /// CLONE_CHILD_CLEARTID / set_tid_address: zerado e acordado quando a thread sai
+    /// (é assim que o pthread_join sabe que a thread terminou).
+    pub clear_tid: u64,
+}
+
+impl Thread {
+    pub fn new(tid: u64) -> Self {
+        Thread {
+            tid,
+            ctx: TrapFrame::default(),
+            fs: 0,
+            fpu: Box::new(Fpu([0; 4096])),
+            fpu_valid: false,
+            state: State::Running,
+            clear_tid: 0,
+        }
+    }
+
+    /// Guarda FS e SSE/AVX da CPU nesta thread.
+    pub fn save_cpu(&mut self) {
+        self.fs = unsafe { Msr::new(super::MSR_FS_BASE).read() };
+        fpu_save(&mut self.fpu);
+        self.fpu_valid = true;
+    }
+
+    pub fn load_cpu(&self) {
+        unsafe { Msr::new(super::MSR_FS_BASE).write(self.fs) };
+        if self.fpu_valid {
+            fpu_restore(&self.fpu);
+        }
+    }
+}
+
+fn ticks() -> u64 {
+    crate::interrupts::ticks()
+}
+
+/// Thread que está rodando agora.
+pub fn me(p: &mut Process) -> &mut Thread {
+    let i = p.cur;
+    &mut p.threads[i]
+}
+
+pub fn live_threads(p: &Process) -> usize {
+    p.threads.iter().filter(|t| t.state != State::Dead).count()
+}
+
+/// Acorda quem dormiu o suficiente e futexes com prazo vencido.
+fn wake_timers(p: &mut Process, now: u64) {
+    for t in p.threads.iter_mut() {
+        match t.state {
+            State::Sleep(until) if now >= until => {
+                t.state = State::Ready;
+            }
+            State::Futex { deadline: Some(d), .. } if now >= d => {
+                t.state = State::Ready;
+                t.ctx.rax = (-ETIMEDOUT) as u64;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Próxima thread pronta depois da atual (round robin). A atual é a última opção.
+fn pick_next(p: &Process) -> Option<usize> {
+    let n = p.threads.len();
+    (1..=n).map(|k| (p.cur + k) % n).find(|&i| p.threads[i].state == State::Ready)
+}
+
+/// Existe outra thread que ainda pode rodar (pronta, dormindo ou esperando futex)?
+pub fn others_alive(p: &Process) -> bool {
+    p.threads.iter().enumerate().any(|(i, t)| i != p.cur && t.state != State::Dead)
+}
+
+// ---- Troca de contexto ------------------------------------------------------------
+
+static mut RESUME_TRAP: TrapFrame = TrapFrame {
+    r15: 0,
+    r14: 0,
+    r13: 0,
+    r12: 0,
+    r11: 0,
+    r10: 0,
+    r9: 0,
+    r8: 0,
+    rbp: 0,
+    rdi: 0,
+    rsi: 0,
+    rdx: 0,
+    rcx: 0,
+    rbx: 0,
+    rax: 0,
+    rip: 0,
+    cs: 0,
+    rflags: 0,
+    rsp: 0,
+    ss: 0,
+};
+
+/// Carrega todos os registradores de `frame` e volta para ring 3 (iretq).
+#[unsafe(naked)]
+unsafe extern "C" fn resume_trap_raw(frame: *const TrapFrame) -> ! {
+    naked_asm!(
+        "cli",
+        "mov rsp, rdi",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "iretq",
+    );
+}
+
+/// Volta para ring 3 no estado `ctx`. A pilha do kernel atual é abandonada.
+pub fn resume(mut ctx: TrapFrame) -> ! {
+    ctx.sanitize();
+    unsafe {
+        RESUME_TRAP = ctx;
+        resume_trap_raw(core::ptr::addr_of!(RESUME_TRAP))
+    }
+}
+
+fn switch_to(p: &mut Process, i: usize) -> ! {
+    p.cur = i;
+    p.slice_start = ticks();
+    let t = &mut p.threads[i];
+    t.state = State::Running;
+    t.load_cpu();
+    resume(t.ctx)
+}
+
+/// Escolhe a próxima thread pronta e pula para ela. Sem nenhuma pronta, espera com as
+/// interrupções ligadas até um sleep ou prazo de futex vencer.
+pub fn schedule() -> ! {
+    loop {
+        let p = current();
+        // Threads mortas saem da lista (a atual pode ser uma delas).
+        let cur_tid = p.threads.get(p.cur).map(|t| t.tid);
+        p.threads.retain(|t| t.state != State::Dead);
+        p.cur = cur_tid.and_then(|tid| p.threads.iter().position(|t| t.tid == tid)).unwrap_or(0);
+        if p.threads.is_empty() {
+            super::exit_process(Exit::Code(0));
+        }
+
+        wake_timers(p, ticks());
+        if let Some(i) = pick_next(p) {
+            switch_to(p, i);
+        }
+        let can_wake = p.threads.iter().any(|t| matches!(t.state, State::Sleep(_) | State::Futex { deadline: Some(_), .. }));
+        if !can_wake {
+            super::write_output(b"[deadlock: todas as threads esperam umas pelas outras]\n");
+            super::exit_process(Exit::Signal(SIGKILL));
+        }
+        x86_64::instructions::interrupts::enable_and_hlt();
+        x86_64::instructions::interrupts::disable();
+        if super::kill_requested() {
+            super::write_output(b"^C\n");
+            super::abort_all(super::SIGINT);
+        }
+    }
+}
+
+/// Para a thread atual dentro de uma syscall: ela fica em `state` e, quando voltar a
+/// rodar, a syscall devolve `ret`.
+pub fn block(f: &SyscallFrame, state: State, ret: u64) -> ! {
+    BLOCKS.fetch_add(1, Ordering::Relaxed);
+    let p = current();
+    let rsp = super::user_rsp();
+    let t = me(p);
+    t.ctx = TrapFrame::from_syscall(f, rsp);
+    t.ctx.rax = ret;
+    t.save_cpu();
+    t.state = state;
+    schedule()
+}
+
+/// Como `block`, mas quando a thread voltar ela executa a mesma syscall de novo
+/// (usado pelo `read` de um pipe vazio).
+pub fn block_restart(f: &SyscallFrame, state: State) -> ! {
+    let p = current();
+    let rsp = super::user_rsp();
+    let t = me(p);
+    t.ctx = TrapFrame::from_syscall(f, rsp);
+    t.ctx.rip -= 2; // a instrução `syscall` tem 2 bytes
+    t.ctx.rax = f.rax; // número da syscall (o dispatch ainda não escreveu o resultado)
+    t.save_cpu();
+    t.state = state;
+    schedule()
+}
+
+/// Timer interrompeu código de ring 3: Ctrl+C, despertadores e preempção.
+pub fn on_timer_user(frame: &mut TrapFrame) {
+    if super::kill_requested() {
+        super::write_output(b"^C\n");
+        super::abort_all(super::SIGINT);
+    }
+    if !super::is_running() {
+        return;
+    }
+    let p = current();
+    let now = ticks();
+    wake_timers(p, now);
+    if now.wrapping_sub(p.slice_start) < SLICE {
+        return;
+    }
+    p.slice_start = now;
+    let Some(next) = pick_next(p) else { return };
+    if next == p.cur {
+        return;
+    }
+    PREEMPTS.fetch_add(1, Ordering::Relaxed);
+    let t = me(p);
+    t.ctx = *frame;
+    t.save_cpu();
+    t.state = State::Ready;
+    p.cur = next;
+    let n = &mut p.threads[next];
+    n.state = State::Running;
+    n.load_cpu();
+    let mut ctx = n.ctx;
+    ctx.sanitize();
+    *frame = ctx;
+}
+
+// ---- Criar, terminar e acordar threads ---------------------------------------------
+
+pub const CLONE_SETTLS: u64 = 0x80000;
+pub const CLONE_PARENT_SETTID: u64 = 0x100000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+
+fn put_u32(p: &mut Process, addr: u64, v: u32) -> bool {
+    if addr == 0 || !p.check_range(addr, 4) {
+        return false;
+    }
+    unsafe { core::ptr::write_volatile(addr as *mut u32, v) };
+    true
+}
+
+pub fn get_u32(p: &mut Process, addr: u64) -> Option<u32> {
+    if addr % 4 != 0 || !p.check_range(addr, 4) {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
+}
+
+/// clone(CLONE_VM | CLONE_THREAD ...): nova thread no mesmo processo. Ela começa
+/// pronta, voltando da mesma syscall com rax = 0 e a pilha `stack`.
+pub fn spawn_thread(f: &SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> Result<u64, i64> {
+    let p = current();
+    if live_threads(p) >= MAX_THREADS {
+        return Err(11); // EAGAIN
+    }
+    let tid = super::new_pid();
+    let mut t = Thread::new(tid);
+    t.ctx = TrapFrame::from_syscall(f, if stack != 0 { stack } else { super::user_rsp() });
+    t.ctx.rax = 0;
+    // A thread nova herda SSE/AVX de quem a criou.
+    t.save_cpu();
+    if flags & CLONE_SETTLS != 0 {
+        t.fs = tls;
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        t.clear_tid = ctid;
+    }
+    t.state = State::Ready;
+    if flags & CLONE_PARENT_SETTID != 0 {
+        put_u32(p, ptid, tid as u32);
+    }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        put_u32(p, ctid, tid as u32);
+    }
+    p.threads.push(t);
+    SPAWNS.fetch_add(1, Ordering::Relaxed);
+    Ok(tid)
+}
+
+/// exit() de uma thread quando ainda há outras.
+pub fn exit_thread() -> ! {
+    let p = current();
+    let clear = me(p).clear_tid;
+    if clear != 0 && put_u32(p, clear, 0) {
+        futex_wake(p, clear, 1);
+    }
+    me(p).state = State::Dead;
+    schedule()
+}
+
+/// Acorda até `n` threads esperando em `addr`. Devolve quantas acordou.
+pub fn futex_wake(p: &mut Process, addr: u64, n: u64) -> u64 {
+    let mut woken = 0;
+    for t in p.threads.iter_mut() {
+        if woken >= n {
+            break;
+        }
+        if let State::Futex { addr: a, .. } = t.state {
+            if a == addr {
+                t.state = State::Ready;
+                t.ctx.rax = 0;
+                woken += 1;
+            }
+        }
+    }
+    woken
+}
+
+/// Move até `n` esperas de `from` para `to` (FUTEX_REQUEUE).
+pub fn futex_requeue(p: &mut Process, from: u64, to: u64, n: u64) -> u64 {
+    let mut moved = 0;
+    for t in p.threads.iter_mut() {
+        if moved >= n {
+            break;
+        }
+        if let State::Futex { addr, deadline } = t.state {
+            if addr == from {
+                t.state = State::Futex { addr: to, deadline };
+                moved += 1;
+            }
+        }
+    }
+    moved
+}
+
+/// Entrada do timer (IRQ0) que salva todos os registradores, para poder trocar de
+/// thread no meio do código do usuário.
+#[unsafe(naked)]
+pub unsafe extern "C" fn timer_entry() {
+    naked_asm!(
+        "push rax",
+        "push rbx",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rdi, rsp",
+        "cld",
+        "call {handler}",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "iretq",
+        handler = sym crate::interrupts::timer_tick,
+    );
+}

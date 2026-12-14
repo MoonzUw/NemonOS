@@ -18,7 +18,8 @@ NemonOS can run **Linux x86_64 ELF binaries (static and dynamic)** in user mode 
 
 - **Kernel side**: own GDT/TSS with user segments, `syscall`/`sysret`, SSE/AVX enabled for user code, a physical frame allocator, per-process page tables with demand paging (`mmap`, `brk`, stack), an ELF64 loader that builds the Linux initial stack (argc/argv/envp/auxv), and ~90 Linux syscalls (files, directories, memory, time, `uname`, `fork`/`execve`/`wait4`, pipes, ...).
 - **Virtual filesystem** seen by programs: `/bin` (embedded programs), `/home` and `/tmp` (the NMONFS1 files, read/write), `/etc`, `/dev` (`null`, `zero`, `tty`, `urandom`) and `/proc` (`meminfo`, `cpuinfo`, `uptime`, `self/exe`, ...).
-- **Processes**: `fork` is "DOS style" — the child runs to completion, then the parent resumes with `wait4` ready. That is enough for shells (`fork` + `exec` + `wait`) and pipelines like `ls /bin | wc -l`. No threads or signal delivery yet.
+- **Threads**: real pthreads. `clone(CLONE_THREAD)`, `futex` (wait/wake/requeue/wake-op, with timeouts), `set_tid_address`/`CLONE_CHILD_CLEARTID` (so `pthread_join` works), per-thread TLS (FS base) and per-thread SSE/AVX state (XSAVE, or FXSAVE on older CPUs). A **preemptive round-robin scheduler** driven by the 1000 Hz timer switches threads every 10 ms; `nanosleep`, `futex` and `sched_yield` give the CPU to other threads, and a deadlock (every thread waiting on another, with no timeout) kills the program instead of freezing the OS. `threads` in `/bin` is the test program (mutex under contention, condition variable, sleeps, TLS, floating point across switches).
+- **Processes**: `fork` is "DOS style" — the child runs to completion, then the parent resumes with `wait4` ready. That is enough for shells (`fork` + `exec` + `wait`), `system()` and pipelines like `ls /bin | wc -l`. No signal delivery yet.
 - **Safety**: a crash in a program (segfault, invalid instruction, division by zero) kills only that program; `Ctrl+C` interrupts it.
 - **Programs in `/bin`**: `hello` (no libc, raw syscalls), `teste` (glibc static: printf, malloc, files, time) and **BusyBox** if a *static* `busybox` is found on the build machine (`/usr/bin/busybox` or `NEMONOS_BUSYBOX=...`) — then `/bin/ls`, `/bin/sh`, `/bin/grep`, ... (~300 commands) work too. Any file put in `kernel/userland/bin/` is embedded as well, together with its `ldd` libraries (see the `LEIA-ME.md` there).
 
@@ -26,7 +27,7 @@ In the Terminal: `programas` lists them; type a program name to run it (`hello a
 
 **Dynamic binaries** work too: the loader reads `PT_INTERP`, maps the interpreter (`ld-linux`) and passes `AT_BASE`, like the real kernel. At build time `ldd` lists the libraries each embedded program needs (`ld.so`, `libc.so.6`, `libm.so.6`, ...) and the build copies them from the build machine into the kernel image, under the same paths (`/lib64`, `/usr/lib`, ...). `teste-dyn` is the dynamic version of `teste`.
 
-Limits for now: only programs whose libraries are embedded (no way to install packages yet), one program at a time, stdin is empty (no interactive programs yet), no networking or graphics for Linux programs.
+Limits for now: only programs whose libraries are embedded (no way to install packages yet), one program (with any number of threads) at a time, stdin is empty (no interactive programs yet), no networking or graphics for Linux programs.
 
 ## Doom
 

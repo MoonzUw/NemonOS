@@ -305,7 +305,14 @@ pub enum Kind {
     PipeWrite(Pipe),
 }
 
-pub type Pipe = alloc::rc::Rc<core::cell::RefCell<alloc::collections::VecDeque<u8>>>;
+#[derive(Default)]
+pub struct PipeBuf {
+    pub data: alloc::collections::VecDeque<u8>,
+    /// Pontas de escrita ainda abertas (com zero, ler um pipe vazio é fim de arquivo).
+    pub writers: usize,
+}
+
+pub type Pipe = alloc::rc::Rc<core::cell::RefCell<PipeBuf>>;
 
 pub const S_IFIFO: u32 = 0o010000;
 
@@ -324,6 +331,15 @@ pub const O_EXCL: u32 = 0o200;
 pub const O_TRUNC: u32 = 0o1000;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_DIRECTORY: u32 = 0o200000;
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Kind::PipeWrite(p) = &self.kind {
+            let mut b = p.borrow_mut();
+            b.writers = b.writers.saturating_sub(1);
+        }
+    }
+}
 
 impl OpenFile {
     pub fn tty() -> Self {
