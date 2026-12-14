@@ -9,8 +9,11 @@ mod disk;
 mod doom;
 mod font_data;
 mod fs;
+mod gdt;
 mod gfx;
 mod interrupts;
+mod linux;
+mod memory;
 mod rtc;
 mod serial;
 
@@ -18,7 +21,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use bootloader_api::BootInfo;
-use bootloader_api::config::BootloaderConfig;
+use bootloader_api::config::{BootloaderConfig, Mapping};
 use core::cell::Cell;
 use core::panic::PanicInfo;
 use gfx::{CHAR_H, CHAR_W, Canvas, Color, Rect, rgb};
@@ -28,12 +31,15 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     // O Doom (C) usa bem mais pilha que o resto do kernel.
     config.kernel_stack_size = 1024 * 1024;
+    // Toda a memória física mapeada no kernel: necessário para montar as tabelas de
+    // páginas dos programas Linux.
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
     config
 };
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 // ---------------------------------------------------------------------------
 // Tema
@@ -99,7 +105,7 @@ impl App {
             App::Terminal => (720, 440),
             App::Files => (680, 420),
             App::Notes => (600, 420),
-            App::About => (460, 430),
+            App::About => (460, 460),
             App::Setup => (540, 380),
             // 640x480 de jogo (4:3) + borda e barra de título
             App::Doom => (642, TITLE_H + 481),
@@ -877,6 +883,7 @@ impl Os {
         let t = self.clock;
         let rows = [
             ("Kernel", String::from("Rust no_std, x86_64")),
+            ("Linux", format!("ABI x86_64, {} programa(s) em /bin", linux::programs().len())),
             ("Tela", format!("{} x {}", self.w, self.h)),
             ("Memória", format!("{} KB de {} MB em uso", allocator::used() / 1024, allocator::HEAP_SIZE / (1024 * 1024))),
             ("Ligado há", format!("{:02}:{:02}:{:02}", up / 3600, (up / 60) % 60, up % 60)),
@@ -1068,6 +1075,7 @@ impl Os {
                 self.log(String::from("Arquivos: ls  cat <arq>  touch <arq>  write <arq> <texto>  rm <arq>"), TEXT);
                 self.log(String::from("Disco:    save  load  install  diskread <lba>  hexdump <lba> [off]  diskwrite <lba> <txt>"), TEXT);
                 self.log(String::from("Sistema:  abrir <app>  data  teclado [abnt2|us]  info  echo  clear  reboot  desligar"), TEXT);
+                self.log(String::from("Linux:    programas  run <prog> [args]  (ou só o nome do programa; Ctrl+C interrompe)"), TEXT);
                 self.log(String::from("Apps:     terminal  arquivos  notas  doom  sobre  instalar"), MUTED);
             }
             "clear" | "limpar" => return ShellAction::Clear,
@@ -1179,10 +1187,153 @@ impl Os {
                 }
                 Err(e) => self.log(format!("erro: {}", e), T_ERR),
             },
-            _ => self.log(format!("comando desconhecido: {} (digite help)", name), T_ERR),
+            "programas" | "bin" => {
+                let progs = linux::programs();
+                if progs.is_empty() {
+                    self.log(String::from("(nenhum programa em /bin)"), MUTED);
+                }
+                for (n, s) in progs {
+                    self.log(format!("/bin/{:<20} {}", n, fmt_size(s)), TEXT);
+                }
+                let applets = linux::applet_count();
+                if applets > 0 {
+                    self.log(format!("+ {} comandos do BusyBox em /bin (ex.: uname -a, free, sh -c '...')", applets), T_INFO);
+                }
+                self.log(String::from("Programas Linux (ELF x86_64 estático). Ex.: hello, run hello a b"), MUTED);
+            }
+            "run" | "executar" => {
+                let words = split_args(rest);
+                if words.is_empty() {
+                    self.log(String::from("uso: run <programa> [argumentos]"), T_WARN);
+                } else {
+                    self.run_linux(&words);
+                }
+            }
+            _ => {
+                // Nome de um programa em /bin (ou um caminho como ./prog, /home/prog)?
+                let is_path = name.contains('/');
+                if is_path || linux::has_command(name) {
+                    self.run_linux(&split_args(cmd));
+                } else {
+                    self.log(format!("comando desconhecido: {} (digite help)", name), T_ERR);
+                }
+            }
         }
         ShellAction::None
     }
+
+    /// Executa um programa Linux e mostra a saída no Terminal.
+    fn run_linux(&mut self, words: &[String]) {
+        let prog = &words[0];
+        let path = if prog.contains('/') { prog.clone() } else { format!("/bin/{}", prog) };
+        let started = interrupts::ticks();
+        match linux::run(&path, words) {
+            Ok(r) => {
+                let text = clean_output(&r.output);
+                let mut lines: Vec<&str> = text.split('\n').collect();
+                if lines.last() == Some(&"") {
+                    lines.pop();
+                }
+                for l in lines {
+                    self.log(String::from(l), TEXT);
+                }
+                if r.output_cut {
+                    self.log(String::from("[saída cortada: passou de 256 KB]"), T_WARN);
+                }
+                let ms = interrupts::ticks().wrapping_sub(started) * 1000 / interrupts::TICK_HZ;
+                match r.exit {
+                    linux::Exit::Code(0) => {}
+                    linux::Exit::Code(c) => self.log(format!("[saiu com código {}]", c), T_WARN),
+                    linux::Exit::Signal(sig) => {
+                        let what = match sig {
+                            linux::SIGINT => "interrompido (Ctrl+C)",
+                            linux::SIGSEGV => "falha de segmentação",
+                            linux::SIGILL => "instrução inválida",
+                            linux::SIGFPE => "erro aritmético",
+                            _ => "morto por sinal",
+                        };
+                        self.log(format!("[{} - sinal {}]", what, sig), T_ERR);
+                    }
+                }
+                serial_println!("[linux] {} terminou: {:?} em {} ms", path, r.exit, ms);
+            }
+            Err(e) => self.log(format!("{}: {}", prog, e), T_ERR),
+        }
+    }
+}
+
+/// Separa argumentos por espaço, respeitando "aspas" e 'aspas simples'.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                has = true;
+            }
+            None if c == ' ' || c == '\t' => {
+                if has {
+                    out.push(core::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// Saída de terminal -> texto para o log: tira cores ANSI, \r e expande tabs.
+fn clean_output(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::new();
+    let mut col = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                // ESC [ ... letra
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        chars.next();
+                        if n.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\r' => {}
+            '\t' => {
+                let n = 8 - col % 8;
+                for _ in 0..n {
+                    out.push(' ');
+                }
+                col += n;
+            }
+            '\n' => {
+                out.push('\n');
+                col = 0;
+            }
+            c if (c as u32) < 0x20 => {}
+            c => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,11 +1563,13 @@ impl Os {
                 // autocompletar o nome do comando
                 const CMDS: &[&str] = &[
                     "help", "clear", "info", "echo", "reboot", "desligar", "data", "teclado", "abrir", "ls", "touch", "write",
-                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup",
+                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup", "programas", "run",
                 ];
                 let cur = self.term_line.trim_start();
                 if !cur.is_empty() && !cur.contains(' ') {
-                    if let Some(m) = CMDS.iter().find(|c| c.starts_with(cur)) {
+                    let progs = linux::programs();
+                    let m = CMDS.iter().copied().find(|c| c.starts_with(cur)).or_else(|| progs.iter().map(|(n, _)| *n).find(|n| n.starts_with(cur)));
+                    if let Some(m) = m {
                         self.term_line = format!("{} ", m);
                     }
                 }
@@ -1627,6 +1780,15 @@ fn halt_loop() -> ! {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     allocator::init_heap();
     serial::init();
+    gdt::init();
+    match boot_info.physical_memory_offset.into_option() {
+        Some(off) => {
+            memory::init(off, &boot_info.memory_regions);
+            let (free, _) = memory::stats();
+            serial_println!("[mem] {} MB livres para programas", free / (1024 * 1024));
+        }
+        None => serial_println!("[mem] bootloader nao mapeou a memoria fisica"),
+    }
 
     let Some(framebuffer) = boot_info.framebuffer.as_mut() else {
         serial_println!("[NemonOS] bootloader nao forneceu framebuffer");
@@ -1641,6 +1803,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut cv = Canvas::new(info.width, info.height);
 
     interrupts::init();
+    linux::init();
+    linux::scan_busybox();
     // Se houver um NMONFS1 no disco, carrega os arquivos salvos.
     match fs::load_from_disk() {
         Ok(n) => serial_println!("[fs] {} arquivo(s) carregados", n),

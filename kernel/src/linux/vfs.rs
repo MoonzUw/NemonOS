@@ -1,0 +1,363 @@
+//! Sistema de arquivos virtual que os programas do Linux enxergam.
+//!
+//! ```text
+//! /bin        programas embutidos no kernel (kernel/userland)
+//! /dev        null, zero, tty, random, urandom
+//! /etc        os-release, hostname, passwd, group
+//! /home       os arquivos do NemonOS (NMONFS1), leitura e escrita
+//! /proc/self/exe
+//! /tmp        mesmo lugar que /home
+//! ```
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
+include!(concat!(env!("OUT_DIR"), "/initrd.rs"));
+
+/// Comandos do BusyBox (se ele estiver em /bin): cada um vira um link /bin/<nome>.
+static mut APPLETS: Vec<String> = Vec::new();
+
+#[allow(static_mut_refs)]
+pub fn set_applets(list: Vec<String>) {
+    unsafe { APPLETS = list };
+}
+
+#[allow(static_mut_refs)]
+pub fn applets() -> &'static [String] {
+    unsafe { APPLETS.as_slice() }
+}
+
+#[derive(Clone)]
+pub enum FileData {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
+impl FileData {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            FileData::Static(s) => s,
+            FileData::Owned(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dev {
+    Null,
+    Zero,
+    Tty,
+    Random,
+}
+
+pub enum Node {
+    Dir(String),
+    File(FileData),
+    /// Arquivo do NMONFS1 (mostrado em /home).
+    Home(String),
+    Dev(Dev),
+    Link(String),
+}
+
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFLNK: u32 = 0o120000;
+
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+/// Junta `path` com `cwd` e resolve `.`/`..`/barras repetidas.
+pub fn normalize(cwd: &str, path: &str) -> String {
+    let full = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", cwd, path) };
+    let mut parts: Vec<&str> = Vec::new();
+    for p in full.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            x => parts.push(x),
+        }
+    }
+    let mut out = String::new();
+    for p in parts {
+        out.push('/');
+        out.push_str(p);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+fn etc_file(name: &str) -> Option<String> {
+    Some(match name {
+        "os-release" => format!(
+            "NAME=\"NemonOS\"\nID=nemonos\nPRETTY_NAME=\"NemonOS {}\"\nVERSION=\"{}\"\nHOME_URL=\"https://github.com/MoonzUw/NemonOS\"\n",
+            crate::VERSION,
+            crate::VERSION
+        ),
+        "hostname" => String::from("nemonos\n"),
+        "passwd" => String::from("root:x:0:0:root:/home:/bin/sh\nnemon:x:0:0:NemonOS:/home:/bin/sh\n"),
+        "group" => String::from("root:x:0:\n"),
+        "issue" => format!("NemonOS {}\n", crate::VERSION),
+        _ => return None,
+    })
+}
+
+const ETC_FILES: [&str; 5] = ["group", "hostname", "issue", "os-release", "passwd"];
+
+/// Arquivos do /proc, gerados na hora.
+fn proc_file(name: &str) -> Option<String> {
+    let ticks = crate::interrupts::ticks();
+    let hz = crate::interrupts::TICK_HZ;
+    Some(match name {
+        "meminfo" => {
+            let (free, total) = crate::memory::stats();
+            format!(
+                "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+                total / 1024,
+                free / 1024,
+                free / 1024
+            )
+        }
+        "uptime" => format!("{}.{:02} 0.00\n", ticks / hz, (ticks % hz) * 100 / hz),
+        "version" => format!("Linux version 6.1.0-nemonos (NemonOS {}, kernel em Rust)\n", crate::VERSION),
+        "loadavg" => String::from("0.00 0.00 0.00 1/1 1\n"),
+        "mounts" => String::from("nemonfs / nemonfs rw 0 0\n"),
+        "cpuinfo" => {
+            let mut brand = [0u8; 48];
+            for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+                #[allow(unused_unsafe)]
+                let r = unsafe { core::arch::x86_64::__cpuid(*leaf) };
+                for (j, v) in [r.eax, r.ebx, r.ecx, r.edx].iter().enumerate() {
+                    brand[i * 16 + j * 4..i * 16 + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            let end = brand.iter().position(|&b| b == 0).unwrap_or(48);
+            let model = String::from_utf8_lossy(&brand[..end]);
+            format!("processor\t: 0\nvendor_id\t: x86_64\nmodel name\t: {}\ncpu cores\t: 1\n\n", model.trim())
+        }
+        _ => return None,
+    })
+}
+
+const PROC_FILES: [&str; 6] = ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version"];
+
+/// Nome de um arquivo do /home (ou /tmp), se o caminho for de lá.
+fn home_name(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/home/").or_else(|| path.strip_prefix("/tmp/"))?;
+    if rest.is_empty() || rest.contains('/') { None } else { Some(rest) }
+}
+
+/// Como `lookup`, mas segue links (até 8 níveis).
+pub fn lookup_follow(path: &str) -> Option<(String, Node)> {
+    let mut p = String::from(path);
+    for _ in 0..8 {
+        match lookup(&p)? {
+            Node::Link(t) => p = t,
+            n => return Some((p, n)),
+        }
+    }
+    None
+}
+
+pub fn lookup(path: &str) -> Option<Node> {
+    match path {
+        "/" | "/bin" | "/dev" | "/etc" | "/home" | "/tmp" | "/proc" | "/proc/self" => return Some(Node::Dir(String::from(path))),
+        "/dev/null" => return Some(Node::Dev(Dev::Null)),
+        "/dev/zero" => return Some(Node::Dev(Dev::Zero)),
+        "/dev/tty" | "/dev/console" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin" => return Some(Node::Dev(Dev::Tty)),
+        "/dev/random" | "/dev/urandom" => return Some(Node::Dev(Dev::Random)),
+        "/proc/self/exe" => return Some(Node::Link(super::current().exe.clone())),
+        "/bin/sh" if INITRD.iter().any(|(n, _)| *n == "busybox") => return Some(Node::Link(String::from("/bin/busybox"))),
+        _ => {}
+    }
+    if let Some(name) = path.strip_prefix("/bin/") {
+        if let Some((_, d)) = INITRD.iter().find(|(n, _)| *n == name) {
+            return Some(Node::File(FileData::Static(d)));
+        }
+        return applets().iter().any(|a| a == name).then(|| Node::Link(String::from("/bin/busybox")));
+    }
+    if let Some(name) = path.strip_prefix("/proc/") {
+        return proc_file(name).map(|s| Node::File(FileData::Owned(s.into_bytes())));
+    }
+    if let Some(name) = path.strip_prefix("/etc/") {
+        return etc_file(name).map(|s| Node::File(FileData::Owned(s.into_bytes())));
+    }
+    if let Some(name) = home_name(path) {
+        return crate::fs::read_bytes(name).map(|_| Node::Home(String::from(name)));
+    }
+    None
+}
+
+/// Entradas de um diretório: (nome, tipo).
+pub fn list_dir(path: &str) -> Vec<(String, u8)> {
+    let s = |n: &str, t: u8| (String::from(n), t);
+    match path {
+        "/" => vec![s("bin", DT_DIR), s("dev", DT_DIR), s("etc", DT_DIR), s("home", DT_DIR), s("proc", DT_DIR), s("tmp", DT_DIR)],
+        "/bin" => {
+            let mut v: Vec<(String, u8)> = INITRD.iter().map(|(n, _)| s(n, DT_REG)).collect();
+            v.extend(applets().iter().filter(|a| !INITRD.iter().any(|(n, _)| n == a)).map(|a| s(a, DT_LNK)));
+            v
+        }
+        "/dev" => ["console", "null", "random", "tty", "urandom", "zero"].iter().map(|n| s(n, DT_CHR)).collect(),
+        "/etc" => ETC_FILES.iter().map(|n| s(n, DT_REG)).collect(),
+        "/home" | "/tmp" => crate::fs::list().into_iter().map(|(n, _)| (n, DT_REG)).collect(),
+        "/proc" => {
+            let mut v = vec![s("self", DT_DIR)];
+            v.extend(PROC_FILES.iter().map(|n| s(n, DT_REG)));
+            v
+        }
+        "/proc/self" => vec![s("exe", DT_LNK)],
+        _ => Vec::new(),
+    }
+}
+
+/// Modo (tipo + permissões) e tamanho de um nó, para stat().
+pub fn stat_of(node: &Node) -> (u32, u64) {
+    match node {
+        Node::Dir(_) => (S_IFDIR | 0o755, 4096),
+        Node::File(FileData::Static(d)) => (S_IFREG | 0o755, d.len() as u64),
+        Node::File(d) => (S_IFREG | 0o644, d.as_slice().len() as u64),
+        Node::Home(n) => (S_IFREG | 0o644, crate::fs::read_bytes(n).map_or(0, |d| d.len() as u64)),
+        Node::Dev(_) => (S_IFCHR | 0o666, 0),
+        Node::Link(t) => (S_IFLNK | 0o777, t.len() as u64),
+    }
+}
+
+/// Número de inode estável a partir do caminho (os programas comparam inodes às vezes).
+pub fn inode_of(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    (h & 0x7fff_ffff) | 1
+}
+
+// ---- Arquivos abertos -------------------------------------------------------------
+
+pub enum Kind {
+    Tty,
+    Dev(Dev),
+    /// Conteúdo em memória. `home` = nome no NMONFS1 se for para gravar de volta.
+    Data { data: Vec<u8>, home: Option<String>, dirty: bool },
+    Static(&'static [u8]),
+    Dir { entries: Vec<(String, u8)> },
+    /// Pontas de um pipe. Como o filho do fork roda até o fim antes do pai continuar,
+    /// quem escreve sempre termina antes de quem lê: o buffer pode ser simples.
+    PipeRead(Pipe),
+    PipeWrite(Pipe),
+}
+
+pub type Pipe = alloc::rc::Rc<core::cell::RefCell<alloc::collections::VecDeque<u8>>>;
+
+pub const S_IFIFO: u32 = 0o010000;
+
+pub struct OpenFile {
+    pub kind: Kind,
+    pub path: String,
+    pub offset: u64,
+    pub flags: u32,
+}
+
+pub const O_ACCMODE: u32 = 3;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_DIRECTORY: u32 = 0o200000;
+
+impl OpenFile {
+    pub fn tty() -> Self {
+        OpenFile { kind: Kind::Tty, path: String::from("/dev/tty"), offset: 0, flags: O_RDWR }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, Kind::Dir { .. })
+    }
+
+    pub fn is_tty(&self) -> bool {
+        matches!(self.kind, Kind::Tty | Kind::Dev(Dev::Tty))
+    }
+
+    pub fn size(&self) -> u64 {
+        match &self.kind {
+            Kind::Data { data, .. } => data.len() as u64,
+            Kind::Static(d) => d.len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// Grava de volta no NMONFS1, se mudou.
+    pub fn flush(&mut self) -> Result<(), &'static str> {
+        if let Kind::Data { data, home: Some(name), dirty } = &mut self.kind {
+            if *dirty {
+                *dirty = false;
+                return crate::fs::write_bytes(name, data).map(|_| ());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+pub fn open(path: &str, flags: u32) -> Result<OpenFile, i64> {
+    use super::syscalls::errno::*;
+    let acc = flags & O_ACCMODE;
+    let writing = acc == O_WRONLY || acc == O_RDWR;
+    let node = lookup(path);
+    let kind = match node {
+        None => {
+            if flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            let Some(name) = home_name(path) else { return Err(EACCES) };
+            crate::fs::write_bytes(name, &[]).map_err(|_| ENOSPC)?;
+            Kind::Data { data: Vec::new(), home: Some(String::from(name)), dirty: false }
+        }
+        Some(_) if flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EEXIST),
+        Some(Node::Dir(p)) => {
+            if writing {
+                return Err(EISDIR);
+            }
+            Kind::Dir { entries: list_dir(&p) }
+        }
+        Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+        Some(Node::Dev(Dev::Tty)) => Kind::Dev(Dev::Tty),
+        Some(Node::Dev(d)) => Kind::Dev(d),
+        Some(Node::Link(t)) => {
+            // /proc/self/exe: segue o link
+            return open(&t, flags);
+        }
+        Some(Node::File(d)) => {
+            if writing {
+                return Err(EACCES);
+            }
+            match d {
+                FileData::Static(s) => Kind::Static(s),
+                FileData::Owned(v) => Kind::Data { data: v, home: None, dirty: false },
+            }
+        }
+        Some(Node::Home(name)) => {
+            let mut data = crate::fs::read_bytes(&name).unwrap_or_default();
+            let mut dirty = false;
+            if writing && flags & O_TRUNC != 0 {
+                data.clear();
+                dirty = true;
+            }
+            Kind::Data { data, home: if writing { Some(name) } else { None }, dirty }
+        }
+    };
+    Ok(OpenFile { kind, path: String::from(path), offset: 0, flags })
+}

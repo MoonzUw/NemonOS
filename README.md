@@ -6,10 +6,25 @@ An experimental `x86_64` operating system kernel written in Rust (`no_std`) feat
 
 - **Desktop environment**: light-themed windows with title bar (minimize / maximize / close), drag to move, double-click to maximize, start menu, taskbar with open apps, real-time clock (CMOS RTC) and keyboard-layout indicator.
 - **Flicker-free rendering**: the whole scene is composed in a RAM back buffer (with the procedural wallpaper cached) and copied to the framebuffer once per frame; the mouse cursor is drawn separately.
+- **Linux compatibility**: runs static Linux x86_64 programs (glibc, BusyBox) — see below.
 - **Apps**: Terminal, Files (browse/preview/delete, save/load from disk), Notes (text editor, `Ctrl+S` saves to disk), **Doom** (shareware, see below), About (system info) and Setup (installs NMONFS1).
 - **Input**: PS/2 keyboard (ABNT2 with dead keys for accents, or US) and PS/2 mouse; PIT timer at 1000 Hz.
 - **Font**: 8x16 bitmap font with lowercase and Latin-1 accents, generated from Terminus Font (SIL OFL 1.1, see `FONT-LICENSE.txt`).
 - **Storage**: ATA PIO LBA28 driver and the `NMONFS1` on-disk filesystem (up to 16 files, 2 KiB each), on a separate data disk (`nemonfs.img`, primary slave) so the boot image is never overwritten. Files are loaded automatically at boot.
+
+## Linux compatibility layer
+
+NemonOS can run **static Linux x86_64 ELF binaries** in user mode (ring 3), translating Linux system calls to the NemonOS kernel — the same idea as WSL1 or FreeBSD's Linuxulator. This is the first step towards running real Linux software (and, one day, things like Steam).
+
+- **Kernel side**: own GDT/TSS with user segments, `syscall`/`sysret`, SSE/AVX enabled for user code, a physical frame allocator, per-process page tables with demand paging (`mmap`, `brk`, stack), an ELF64 loader that builds the Linux initial stack (argc/argv/envp/auxv), and ~90 Linux syscalls (files, directories, memory, time, `uname`, `fork`/`execve`/`wait4`, pipes, ...).
+- **Virtual filesystem** seen by programs: `/bin` (embedded programs), `/home` and `/tmp` (the NMONFS1 files, read/write), `/etc`, `/dev` (`null`, `zero`, `tty`, `urandom`) and `/proc` (`meminfo`, `cpuinfo`, `uptime`, `self/exe`, ...).
+- **Processes**: `fork` is "DOS style" — the child runs to completion, then the parent resumes with `wait4` ready. That is enough for shells (`fork` + `exec` + `wait`) and pipelines like `ls /bin | wc -l`. No threads or signal delivery yet.
+- **Safety**: a crash in a program (segfault, invalid instruction, division by zero) kills only that program; `Ctrl+C` interrupts it.
+- **Programs in `/bin`**: `hello` (no libc, raw syscalls), `teste` (glibc static: printf, malloc, files, time) and **BusyBox** if a *static* `busybox` is found on the build machine (`/usr/bin/busybox` or `NEMONOS_BUSYBOX=...`) — then `/bin/ls`, `/bin/sh`, `/bin/grep`, ... (~300 commands) work too. Any file put in `kernel/userland/bin/` is embedded as well (see the `LEIA-ME.md` there).
+
+In the Terminal: `programas` lists them; type a program name to run it (`hello a b`, `teste`, `uname -a`, `free`, `sh -c 'seq 1 5 | sort -r'`) or use `run <prog> [args]`. Built-in commands (`ls`, `cat`, ...) take precedence, so use `busybox ls -l /` or `sh -c 'ls -l /'` for the Linux ones.
+
+Limits for now: only static binaries (no `ld.so`), one program at a time, stdin is empty (no interactive programs yet), no networking or graphics for Linux programs.
 
 ## Doom
 
@@ -44,14 +59,16 @@ In the QEMU window, click inside to capture the mouse (`Ctrl+Alt+G` releases it)
 
 ```text
 NemonOS/
-├── kernel/   # x86_64 no_std kernel: gfx, window manager/apps, interrupts, rtc, fs, disk, doom bridge
-│   └── doom/ # doomgeneric (C, GPL-2.0), minimal libc and the shareware WAD
+├── kernel/      # x86_64 no_std kernel: gfx, window manager/apps, interrupts, rtc, fs, disk, doom bridge
+│   ├── src/linux/ # Linux compatibility layer: ELF loader, syscalls, virtual filesystem
+│   ├── userland/  # Linux test programs embedded in /bin (+ bin/ for your own static binaries)
+│   └── doom/      # doomgeneric (C, GPL-2.0), minimal libc and the shareware WAD
 └── os/       # Builds the BIOS image and launches QEMU (creates nemonfs.img on first run)
 ```
 
 ## Building & Running
 
-Requires a nightly toolchain (pinned by `rust-toolchain.toml`, with `rust-src` and `llvm-tools-preview`), a C compiler (`gcc` or `clang`, for Doom) and QEMU:
+Requires a nightly toolchain (pinned by `rust-toolchain.toml`, with `rust-src` and `llvm-tools-preview`), a C compiler (`gcc` or `clang`, for Doom and the Linux test programs; the static glibc — `glibc-static` on some distros — is needed for `teste`, otherwise it is skipped) and QEMU:
 
 ```bash
 cargo run -p os

@@ -1,0 +1,1117 @@
+//! Tradução das syscalls do Linux (x86_64) para o NemonOS.
+//!
+//! Números e estruturas seguem o ABI do Linux x86_64 (arch/x86/entry/syscalls/syscall_64.tbl).
+//! Syscalls que ainda não existem devolvem -ENOSYS e aparecem na serial, para ficar fácil
+//! saber o que falta implementar para um programa novo.
+
+use super::vfs::{self, Kind, OpenFile};
+use super::{Exit, FileRef, Process, SyscallFrame, current};
+use crate::memory::PAGE;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+#[allow(dead_code)]
+pub mod errno {
+    pub const EPERM: i64 = 1;
+    pub const ENOENT: i64 = 2;
+    pub const ESRCH: i64 = 3;
+    pub const EINTR: i64 = 4;
+    pub const EIO: i64 = 5;
+    pub const ENOEXEC: i64 = 8;
+    pub const EBADF: i64 = 9;
+    pub const ECHILD: i64 = 10;
+    pub const EAGAIN: i64 = 11;
+    pub const ENOMEM: i64 = 12;
+    pub const EACCES: i64 = 13;
+    pub const EFAULT: i64 = 14;
+    pub const EEXIST: i64 = 17;
+    pub const ENOTDIR: i64 = 20;
+    pub const EISDIR: i64 = 21;
+    pub const EINVAL: i64 = 22;
+    pub const EMFILE: i64 = 24;
+    pub const ENOTTY: i64 = 25;
+    pub const EFBIG: i64 = 27;
+    pub const ENOSPC: i64 = 28;
+    pub const ESPIPE: i64 = 29;
+    pub const EROFS: i64 = 30;
+    pub const ERANGE: i64 = 34;
+    pub const ENAMETOOLONG: i64 = 36;
+    pub const ENOSYS: i64 = 38;
+    pub const ENOTEMPTY: i64 = 39;
+}
+use errno::*;
+
+const AT_FDCWD: i64 = -100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_REMOVEDIR: u64 = 0x200;
+
+type R = Result<u64, i64>;
+
+/// Tamanho máximo do conteúdo de um pipe.
+const PIPE_MAX: usize = 1024 * 1024;
+const SIGPIPE: i32 = 13;
+/// Liga para ver todas as syscalls na serial (útil para descobrir o que um programa novo precisa).
+const TRACE: bool = false;
+
+/// Ponto de entrada chamado pelo assembly da syscall.
+pub extern "C" fn dispatch(f: &mut SyscallFrame) {
+    let nr = f.rax;
+    let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
+    let r = match nr {
+        0 => sys_read(a[0], a[1], a[2]),
+        1 => sys_write(a[0], a[1], a[2]),
+        2 => sys_openat(AT_FDCWD as u64, a[0], a[1], a[2]),
+        3 => sys_close(a[0]),
+        4 | 6 => sys_newfstatat(AT_FDCWD as u64, a[0], a[1], 0),
+        5 => sys_fstat(a[0], a[1]),
+        8 => sys_lseek(a[0], a[1] as i64, a[2]),
+        9 => sys_mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+        10 => Ok(0), // mprotect: todas as páginas ficam leitura/escrita
+        11 => sys_munmap(a[0], a[1]),
+        12 => sys_brk(a[0]),
+        13 => sys_rt_sigaction(a[2]),
+        14 => sys_rt_sigprocmask(a[2], a[3]),
+        16 => sys_ioctl(a[0], a[1], a[2]),
+        17 => sys_pread(a[0], a[1], a[2], a[3]),
+        19 => sys_readv(a[0], a[1], a[2]),
+        20 => sys_writev(a[0], a[1], a[2]),
+        21 => sys_faccessat(AT_FDCWD as u64, a[0]),
+        24 => Ok(0), // sched_yield
+        28 => Ok(0), // madvise
+        32 => sys_dup(a[0], 0),
+        33 => sys_dup2(a[0], a[1]),
+        35 => sys_nanosleep(a[0]),
+        40 => sys_sendfile(a[0], a[1], a[2], a[3]),
+        39 | 186 => Ok(current().pid), // getpid, gettid
+        56 => sys_clone(f, a[0], a[1], a[2], a[3], a[4]),
+        57 | 58 => sys_clone(f, 17, 0, 0, 0, 0), // fork, vfork
+        59 => sys_execve(f, a[0], a[1], a[2]),
+        60 | 231 => {
+            flush_all();
+            super::exit_process(Exit::Code(a[0] as i32))
+        }
+        61 => sys_wait4(a[0] as i64, a[1], a[2]),
+        62 => sys_kill(a[0], a[1]),
+        200 => sys_kill(current().pid, a[1]), // tkill
+        234 => sys_kill(a[1], a[2]),     // tgkill
+        63 => sys_uname(a[0]),
+        72 => sys_fcntl(a[0], a[1], a[2]),
+        74 | 75 => Ok(0), // fsync, fdatasync
+        77 => Ok(0),      // ftruncate (aproximação)
+        79 => sys_getcwd(a[0], a[1]),
+        80 => sys_chdir(a[0]),
+        83 | 258 => Err(EPERM), // mkdir
+        87 => sys_unlinkat(AT_FDCWD as u64, a[0], 0),
+        89 => sys_readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
+        90 | 91 | 92 | 93 | 94 | 260 | 268 => Ok(0), // chmod/fchmod/chown/...: sem permissões ainda
+        95 => Ok(0o022),                             // umask
+        96 => sys_gettimeofday(a[0]),
+        97 => sys_getrlimit(a[0], a[1]),
+        99 => sys_sysinfo(a[0]),
+        102 | 104 | 107 | 108 => Ok(0), // getuid, getgid, geteuid, getegid
+        109 | 112 => Ok(1),             // setpgid, setsid
+        110 => Ok(current().ppid),      // getppid
+        111 | 121 | 124 => Ok(1),       // getpgrp, getpgid, getsid
+        105 | 106 | 113 | 114 | 117 | 119 => Ok(0), // setuid & cia
+        115 => Ok(0),                   // getgroups
+        118 | 120 => sys_getresid(a[0], a[1], a[2]),
+        131 => Ok(0), // sigaltstack
+        157 => Ok(0), // prctl
+        158 => sys_arch_prctl(a[0], a[1]),
+        160 => Ok(0), // setrlimit
+        201 => sys_time(a[0]),
+        202 => sys_futex(a[0], a[1], a[2]),
+        204 => sys_sched_getaffinity(a[1], a[2]),
+        217 => sys_getdents64(a[0], a[1], a[2]),
+        218 => Ok(current().pid), // set_tid_address -> tid
+        228 => sys_clock_gettime(a[0], a[1]),
+        229 => sys_clock_getres(a[1]),
+        230 => sys_clock_nanosleep(a[0], a[1], a[2]),
+        257 => sys_openat(a[0], a[1], a[2], a[3]),
+        262 => sys_newfstatat(a[0], a[1], a[2], a[3]),
+        263 => sys_unlinkat(a[0], a[1], a[2]),
+        267 => sys_readlinkat(a[0], a[1], a[2], a[3]),
+        269 | 439 => sys_faccessat(a[0], a[1]),
+        273 => Ok(0), // set_robust_list
+        292 => sys_dup2(a[0], a[1]),
+        22 => sys_pipe(a[0]),
+        293 => sys_pipe(a[0]),
+        302 => sys_prlimit(a[2], a[3]),
+        318 => sys_getrandom(a[0], a[1]),
+        332 => Err(ENOSYS), // statx: a libc cai para newfstatat
+        334 => Err(ENOSYS), // rseq
+        435 => Err(ENOSYS), // clone3
+        _ => {
+            crate::serial_println!("[linux] syscall não implementada: {}", nr);
+            Err(ENOSYS)
+        }
+    };
+    if TRACE { crate::serial_println!("[sc] {}({:#x},{:#x},{:#x},{:#x}) = {:?}", nr, a[0], a[1], a[2], a[3], r); }
+    f.rax = match r {
+        Ok(v) => v,
+        Err(e) => (-e) as u64,
+    };
+}
+
+// ---- Acesso à memória do programa -------------------------------------------------------
+
+fn user_buf(p: &mut Process, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if !p.check_range(addr, len) {
+        return Err(EFAULT);
+    }
+    Ok(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len as usize) })
+}
+
+fn put_u64(p: &mut Process, addr: u64, v: u64) -> Result<(), i64> {
+    user_buf(p, addr, 8)?.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+fn get_u64(p: &mut Process, addr: u64) -> Result<u64, i64> {
+    Ok(u64::from_le_bytes(user_buf(p, addr, 8)?.try_into().unwrap()))
+}
+
+/// Lê uma string C (terminada em 0) do programa.
+fn user_cstr(p: &mut Process, addr: u64) -> Result<String, i64> {
+    let mut out = Vec::new();
+    let mut a = addr;
+    loop {
+        if out.len() > 4096 {
+            return Err(ENAMETOOLONG);
+        }
+        let b = user_buf(p, a, 1)?[0];
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+        a += 1;
+    }
+    String::from_utf8(out).map_err(|_| EINVAL)
+}
+
+fn user_path(p: &mut Process, dirfd: u64, addr: u64) -> Result<String, i64> {
+    let s = user_cstr(p, addr)?;
+    let base = if s.starts_with('/') || dirfd as i64 == AT_FDCWD {
+        p.cwd.clone()
+    } else {
+        let f = get_fd(p, dirfd)?;
+        let b = f.borrow();
+        if !b.is_dir() {
+            return Err(ENOTDIR);
+        }
+        b.path.clone()
+    };
+    Ok(vfs::normalize(&base, &s))
+}
+
+// ---- Descritores ---------------------------------------------------------------------
+
+fn get_fd(p: &Process, fd: u64) -> Result<FileRef, i64> {
+    p.fds.get(fd as usize).and_then(|f| f.clone()).ok_or(EBADF)
+}
+
+fn alloc_fd(p: &mut Process, f: FileRef, min: usize) -> Result<u64, i64> {
+    for i in min..p.fds.len() {
+        if p.fds[i].is_none() {
+            p.fds[i] = Some(f);
+            return Ok(i as u64);
+        }
+    }
+    if p.fds.len() >= 256 {
+        return Err(EMFILE);
+    }
+    while p.fds.len() < min {
+        p.fds.push(None);
+    }
+    p.fds.push(Some(f));
+    Ok((p.fds.len() - 1) as u64)
+}
+
+fn flush_all() {
+    for f in current().fds.iter().flatten() {
+        let _ = f.borrow_mut().flush();
+    }
+}
+
+// ---- Arquivos ------------------------------------------------------------------------------
+
+fn sys_openat(dirfd: u64, path: u64, flags: u64, _mode: u64) -> R {
+    let p = current();
+    let path = user_path(p, dirfd, path)?;
+    let f = vfs::open(&path, flags as u32)?;
+    alloc_fd(p, Rc::new(RefCell::new(f)), 0)
+}
+
+fn sys_close(fd: u64) -> R {
+    let p = current();
+    let f = p.fds.get_mut(fd as usize).and_then(|f| f.take()).ok_or(EBADF)?;
+    // Só grava no NMONFS1 quando o último descritor que aponta para o arquivo fecha.
+    if Rc::strong_count(&f) == 1 {
+        f.borrow_mut().flush().map_err(|_| EFBIG)?;
+    }
+    Ok(0)
+}
+
+fn read_into(f: &mut OpenFile, buf: &mut [u8], at: Option<u64>) -> R {
+    let off = at.unwrap_or(f.offset);
+    let n = match &f.kind {
+        Kind::Tty | Kind::Dev(vfs::Dev::Tty) => 0, // ainda sem entrada de teclado: fim de arquivo
+        Kind::Dev(vfs::Dev::Null) => 0,
+        Kind::Dev(vfs::Dev::Zero) => {
+            buf.fill(0);
+            buf.len()
+        }
+        Kind::Dev(vfs::Dev::Random) => {
+            fill_random(buf);
+            buf.len()
+        }
+        Kind::Data { data, .. } => copy_at(data, off, buf),
+        Kind::Static(d) => copy_at(d, off, buf),
+        Kind::Dir { .. } => return Err(EISDIR),
+        Kind::PipeRead(pipe) => {
+            let mut q = pipe.borrow_mut();
+            let n = q.len().min(buf.len());
+            for (i, b) in q.drain(..n).enumerate() {
+                buf[i] = b;
+            }
+            return Ok(n as u64);
+        }
+        Kind::PipeWrite(_) => return Err(EBADF),
+    };
+    if at.is_none() {
+        f.offset += n as u64;
+    }
+    Ok(n as u64)
+}
+
+fn copy_at(src: &[u8], off: u64, buf: &mut [u8]) -> usize {
+    if off >= src.len() as u64 {
+        return 0;
+    }
+    let s = &src[off as usize..];
+    let n = s.len().min(buf.len());
+    buf[..n].copy_from_slice(&s[..n]);
+    n
+}
+
+fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
+    if f.flags & vfs::O_ACCMODE == 0 && !f.is_tty() && !matches!(f.kind, Kind::Dev(_) | Kind::PipeWrite(_)) {
+        return Err(EBADF);
+    }
+    match &mut f.kind {
+        Kind::Tty | Kind::Dev(vfs::Dev::Tty) => p.write_output(data),
+        Kind::Dev(_) => {}
+        Kind::Data { data: buf, home: Some(_), dirty } => {
+            let off = if f.flags & vfs::O_APPEND != 0 { buf.len() } else { f.offset as usize };
+            let end = off + data.len();
+            if end > crate::fs::MAX_FILE_BYTES {
+                return Err(EFBIG);
+            }
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf[off..end].copy_from_slice(data);
+            *dirty = true;
+            f.offset = end as u64;
+        }
+        Kind::Dir { .. } => return Err(EISDIR),
+        Kind::PipeWrite(pipe) => {
+            let mut q = pipe.borrow_mut();
+            if q.len() + data.len() > PIPE_MAX {
+                // Quem lê só roda depois que quem escreve termina; um escritor sem fim
+                // (ex.: `yes | head`) ganharia memória para sempre. Como no Linux quando
+                // o leitor fecha o pipe: SIGPIPE.
+                drop(q);
+                super::exit_process(Exit::Signal(SIGPIPE));
+            }
+            q.extend(data.iter().copied());
+        }
+        _ => return Err(EBADF),
+    }
+    Ok(data.len() as u64)
+}
+
+fn sys_read(fd: u64, buf: u64, len: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let b = user_buf(p, buf, len)?;
+    read_into(&mut f.borrow_mut(), b, None)
+}
+
+fn sys_pread(fd: u64, buf: u64, len: u64, off: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let b = user_buf(p, buf, len)?;
+    read_into(&mut f.borrow_mut(), b, Some(off))
+}
+
+fn sys_write(fd: u64, buf: u64, len: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let data = user_buf(p, buf, len)?;
+    write_from(p, &mut f.borrow_mut(), data)
+}
+
+/// sendfile: copia de um arquivo para outro dentro do kernel (o `cat` do BusyBox usa).
+fn sys_sendfile(out_fd: u64, in_fd: u64, off_ptr: u64, count: u64) -> R {
+    let p = current();
+    let src = get_fd(p, in_fd)?;
+    let dst = get_fd(p, out_fd)?;
+    let mut buf = alloc::vec![0u8; count.min(64 * 1024) as usize];
+    let n = if off_ptr != 0 {
+        let off = get_u64(p, off_ptr)?;
+        let n = read_into(&mut src.borrow_mut(), &mut buf, Some(off))?;
+        put_u64(p, off_ptr, off + n)?;
+        n
+    } else {
+        read_into(&mut src.borrow_mut(), &mut buf, None)?
+    };
+    write_from(p, &mut dst.borrow_mut(), &buf[..n as usize])
+}
+
+fn iovecs(p: &mut Process, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
+    if cnt > 1024 {
+        return Err(EINVAL);
+    }
+    let mut v = Vec::new();
+    for i in 0..cnt {
+        v.push((get_u64(p, iov + i * 16)?, get_u64(p, iov + i * 16 + 8)?));
+    }
+    Ok(v)
+}
+
+fn sys_writev(fd: u64, iov: u64, cnt: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let mut total = 0;
+    for (base, len) in iovecs(p, iov, cnt)? {
+        let data = user_buf(p, base, len)?;
+        total += write_from(p, &mut f.borrow_mut(), data)?;
+    }
+    Ok(total)
+}
+
+fn sys_readv(fd: u64, iov: u64, cnt: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let mut total = 0;
+    for (base, len) in iovecs(p, iov, cnt)? {
+        let b = user_buf(p, base, len)?;
+        let n = read_into(&mut f.borrow_mut(), b, None)?;
+        total += n;
+        if n < len {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn sys_lseek(fd: u64, off: i64, whence: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let mut f = f.borrow_mut();
+    if f.is_tty() || matches!(f.kind, Kind::PipeRead(_) | Kind::PipeWrite(_)) {
+        return Err(ESPIPE);
+    }
+    let base = match whence {
+        0 => 0,
+        1 => f.offset as i64,
+        2 => f.size() as i64,
+        _ => return Err(EINVAL),
+    };
+    let n = base.checked_add(off).filter(|v| *v >= 0).ok_or(EINVAL)?;
+    f.offset = n as u64;
+    Ok(n as u64)
+}
+
+/// struct stat do x86_64 (144 bytes).
+fn write_stat(p: &mut Process, addr: u64, path: &str, mode: u32, size: u64) -> R {
+    let b = user_buf(p, addr, 144)?;
+    b.fill(0);
+    let now = unix_time();
+    b[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+    b[8..16].copy_from_slice(&vfs::inode_of(path).to_le_bytes());
+    b[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+    b[24..28].copy_from_slice(&mode.to_le_bytes());
+    b[48..56].copy_from_slice(&size.to_le_bytes());
+    b[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+    b[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    for t in [72, 88, 104] {
+        b[t..t + 8].copy_from_slice(&now.to_le_bytes());
+    }
+    Ok(0)
+}
+
+fn stat_open(f: &OpenFile) -> (u32, u64) {
+    match &f.kind {
+        Kind::Tty | Kind::Dev(_) => (vfs::S_IFCHR | 0o620, 0),
+        Kind::Dir { .. } => (vfs::S_IFDIR | 0o755, 4096),
+        Kind::Static(_) => (vfs::S_IFREG | 0o755, f.size()),
+        Kind::Data { .. } => (vfs::S_IFREG | 0o644, f.size()),
+        Kind::PipeRead(_) | Kind::PipeWrite(_) => (vfs::S_IFIFO | 0o600, 0),
+    }
+}
+
+fn sys_fstat(fd: u64, st: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let (mode, size, path) = {
+        let b = f.borrow();
+        let (m, s) = stat_open(&b);
+        (m, s, b.path.clone())
+    };
+    write_stat(p, st, &path, mode, size)
+}
+
+fn sys_newfstatat(dirfd: u64, path: u64, st: u64, flags: u64) -> R {
+    let p = current();
+    if flags & AT_EMPTY_PATH != 0 && user_cstr(p, path)?.is_empty() {
+        return sys_fstat(dirfd, st);
+    }
+    let path = user_path(p, dirfd, path)?;
+    let node = vfs::lookup(&path).ok_or(ENOENT)?;
+    let (mode, size) = match node {
+        // stat (sem o "l") segue o link
+        vfs::Node::Link(t) if flags & 0x100 == 0 => vfs::lookup(&t).map_or((0, 0), |n| vfs::stat_of(&n)),
+        n => vfs::stat_of(&n),
+    };
+    write_stat(p, st, &path, mode, size)
+}
+
+fn sys_faccessat(dirfd: u64, path: u64) -> R {
+    let p = current();
+    let path = user_path(p, dirfd, path)?;
+    vfs::lookup(&path).map(|_| 0).ok_or(ENOENT)
+}
+
+fn sys_getdents64(fd: u64, buf: u64, len: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    let out = user_buf(p, buf, len)?;
+    let mut f = f.borrow_mut();
+    let dir_path = f.path.clone();
+    let off = f.offset as usize;
+    let Kind::Dir { entries } = &f.kind else { return Err(ENOTDIR) };
+    // "." e ".." primeiro, depois as entradas de verdade.
+    let mut all: Vec<(String, u8)> = Vec::new();
+    all.push((String::from("."), vfs::DT_DIR));
+    all.push((String::from(".."), vfs::DT_DIR));
+    all.extend(entries.iter().cloned());
+    let mut pos = 0usize;
+    let mut idx = off;
+    while idx < all.len() {
+        let (name, t) = &all[idx];
+        let reclen = (19 + name.len() + 1 + 7) & !7;
+        if pos + reclen > out.len() {
+            if pos == 0 {
+                return Err(EINVAL);
+            }
+            break;
+        }
+        let e = &mut out[pos..pos + reclen];
+        e.fill(0);
+        let ino = vfs::inode_of(&alloc::format!("{}/{}", dir_path, name));
+        e[0..8].copy_from_slice(&ino.to_le_bytes());
+        e[8..16].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+        e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        e[18] = *t;
+        e[19..19 + name.len()].copy_from_slice(name.as_bytes());
+        pos += reclen;
+        idx += 1;
+    }
+    f.offset = idx as u64;
+    Ok(pos as u64)
+}
+
+fn sys_readlinkat(dirfd: u64, path: u64, buf: u64, len: u64) -> R {
+    let p = current();
+    let path = user_path(p, dirfd, path)?;
+    match vfs::lookup(&path) {
+        Some(vfs::Node::Link(t)) => {
+            let b = user_buf(p, buf, len)?;
+            let n = t.len().min(b.len());
+            b[..n].copy_from_slice(&t.as_bytes()[..n]);
+            Ok(n as u64)
+        }
+        Some(_) => Err(EINVAL),
+        None => Err(ENOENT),
+    }
+}
+
+fn sys_unlinkat(dirfd: u64, path: u64, flags: u64) -> R {
+    let p = current();
+    let path = user_path(p, dirfd, path)?;
+    if flags & AT_REMOVEDIR != 0 {
+        return Err(EPERM);
+    }
+    match vfs::lookup(&path) {
+        Some(vfs::Node::Home(name)) => crate::fs::rm(&name).map(|_| 0).map_err(|_| ENOENT),
+        Some(vfs::Node::Dir(_)) => Err(EISDIR),
+        Some(_) => Err(EROFS),
+        None => Err(ENOENT),
+    }
+}
+
+fn sys_getcwd(buf: u64, len: u64) -> R {
+    let p = current();
+    let cwd = p.cwd.clone();
+    if (cwd.len() + 1) as u64 > len {
+        return Err(ERANGE);
+    }
+    let b = user_buf(p, buf, cwd.len() as u64 + 1)?;
+    b[..cwd.len()].copy_from_slice(cwd.as_bytes());
+    b[cwd.len()] = 0;
+    Ok(cwd.len() as u64 + 1)
+}
+
+fn sys_chdir(path: u64) -> R {
+    let p = current();
+    let path = user_path(p, AT_FDCWD as u64, path)?;
+    match vfs::lookup(&path) {
+        Some(vfs::Node::Dir(d)) => {
+            p.cwd = d;
+            Ok(0)
+        }
+        Some(_) => Err(ENOTDIR),
+        None => Err(ENOENT),
+    }
+}
+
+fn sys_dup(fd: u64, min: usize) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    alloc_fd(p, f, min)
+}
+
+fn sys_dup2(old: u64, new: u64) -> R {
+    let p = current();
+    let f = get_fd(p, old)?;
+    if old == new {
+        return Ok(new);
+    }
+    if new >= 256 {
+        return Err(EBADF);
+    }
+    while p.fds.len() <= new as usize {
+        p.fds.push(None);
+    }
+    if let Some(prev) = p.fds[new as usize].replace(f) {
+        if Rc::strong_count(&prev) == 1 {
+            let _ = prev.borrow_mut().flush();
+        }
+    }
+    Ok(new)
+}
+
+fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    match cmd {
+        0 | 1030 => sys_dup(fd, arg as usize), // F_DUPFD, F_DUPFD_CLOEXEC
+        1 | 2 => Ok(0),                        // F_GETFD / F_SETFD
+        3 => Ok(f.borrow().flags as u64),      // F_GETFL
+        4 => Ok(0),                            // F_SETFL
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_ioctl(fd: u64, req: u64, arg: u64) -> R {
+    let p = current();
+    let f = get_fd(p, fd)?;
+    if !f.borrow().is_tty() {
+        return Err(ENOTTY);
+    }
+    match req {
+        0x5401 => {
+            // TCGETS: um termios do kernel (36 bytes) "neutro"; a libc só quer saber se
+            // é terminal. Cuidado: escrever mais que 36 bytes estoura a pilha do programa.
+            user_buf(p, arg, 36)?.fill(0);
+            Ok(0)
+        }
+        0x5402..=0x5404 => Ok(0), // TCSETS*
+        0x5413 => {
+            // TIOCGWINSZ: linhas, colunas
+            let b = user_buf(p, arg, 8)?;
+            b.fill(0);
+            b[0..2].copy_from_slice(&25u16.to_le_bytes());
+            b[2..4].copy_from_slice(&80u16.to_le_bytes());
+            Ok(0)
+        }
+        0x540F => {
+            // TIOCGPGRP
+            user_buf(p, arg, 4)?.copy_from_slice(&1u32.to_le_bytes());
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
+    }
+}
+
+// ---- Memória ---------------------------------------------------------------------------------
+
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+
+fn sys_mmap(addr: u64, len: u64, _prot: u64, flags: u64, fd: u64, off: u64) -> R {
+    let p = current();
+    if len == 0 || off % PAGE != 0 {
+        return Err(EINVAL);
+    }
+    let len = len.checked_add(PAGE - 1).ok_or(ENOMEM)? & !(PAGE - 1);
+    let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+        if addr % PAGE != 0 || addr < super::USER_MIN || addr.checked_add(len).is_none_or(|e| e > super::USER_END) {
+            return Err(EINVAL);
+        }
+        if p.overlaps(addr, addr + len) {
+            if flags & MAP_FIXED_NOREPLACE != 0 {
+                return Err(EEXIST);
+            }
+            p.remove_range(addr, addr + len);
+        }
+        addr
+    } else {
+        p.find_free(len).ok_or(ENOMEM)?
+    };
+    p.add_vma(start, start + len);
+    if flags & MAP_ANONYMOUS == 0 {
+        // Arquivo: copia o conteúdo agora (cópia privada; sem MAP_SHARED de verdade).
+        let f = get_fd(p, fd)?;
+        let b = user_buf(p, start, len)?;
+        read_into(&mut f.borrow_mut(), b, Some(off))?;
+    }
+    Ok(start)
+}
+
+fn sys_munmap(addr: u64, len: u64) -> R {
+    let p = current();
+    if addr % PAGE != 0 || len == 0 {
+        return Err(EINVAL);
+    }
+    let end = (addr.saturating_add(len) + PAGE - 1) & !(PAGE - 1);
+    p.remove_range(addr, end.min(super::USER_END));
+    Ok(0)
+}
+
+fn sys_brk(new: u64) -> R {
+    let p = current();
+    let old_top = (p.brk + PAGE - 1) & !(PAGE - 1);
+    if new < p.brk_start {
+        return Ok(p.brk);
+    }
+    let new_top = (new + PAGE - 1) & !(PAGE - 1);
+    if new_top > old_top {
+        if p.overlaps(old_top, new_top) || new_top >= super::MMAP_BASE {
+            return Ok(p.brk);
+        }
+        p.add_vma(old_top, new_top);
+    } else if new_top < old_top {
+        p.remove_range(new_top, old_top);
+    }
+    p.brk = new;
+    Ok(new)
+}
+
+fn sys_arch_prctl(code: u64, addr: u64) -> R {
+    use x86_64::registers::model_specific::Msr;
+    match code {
+        0x1002 => {
+            // ARCH_SET_FS: base do TLS
+            if addr >= super::USER_END {
+                return Err(EPERM);
+            }
+            unsafe { Msr::new(super::MSR_FS_BASE).write(addr) };
+            Ok(0)
+        }
+        0x1003 => {
+            // ARCH_GET_FS
+            let v = unsafe { Msr::new(super::MSR_FS_BASE).read() };
+            put_u64(current(), addr, v)?;
+            Ok(0)
+        }
+        0x1001 | 0x1004 => Ok(0), // GS: não usado
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_futex(_uaddr: u64, op: u64, _val: u64) -> R {
+    // Só existe uma thread: ninguém para acordar e nada para esperar.
+    match op & 0x7f {
+        0 | 9 => Err(EAGAIN), // FUTEX_WAIT
+        _ => Ok(0),
+    }
+}
+
+// ---- Sinais (ainda sem entrega de sinais) -------------------------------------------------
+
+fn sys_rt_sigaction(old: u64) -> R {
+    if old != 0 {
+        user_buf(current(), old, 32)?.fill(0);
+    }
+    Ok(0)
+}
+
+fn sys_rt_sigprocmask(old: u64, size: u64) -> R {
+    if old != 0 {
+        user_buf(current(), old, size.min(128))?.fill(0);
+    }
+    Ok(0)
+}
+
+/// Sinal para o próprio processo (ex.: abort() manda SIGABRT): termina com o sinal.
+fn sys_kill(pid: u64, sig: u64) -> R {
+    let me = current().pid as i64;
+    if pid as i64 != me && pid as i64 != 0 && pid as i64 != -1 {
+        return Err(ESRCH);
+    }
+    match sig {
+        0 => Ok(0),
+        17 | 18 | 23 | 28 => Ok(0), // SIGCHLD, SIGCONT, SIGURG, SIGWINCH: ignorados por padrão
+        s if s < 65 => {
+            flush_all();
+            super::exit_process(Exit::Signal(s as i32))
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+// ---- Tempo -------------------------------------------------------------------------------------
+
+/// Segundos desde 1970 a partir do relógio CMOS.
+pub fn unix_time() -> u64 {
+    let t = crate::rtc::now();
+    let (y, m, d) = (t.year as i64, t.month as i64, t.day as i64);
+    // dias desde a época (algoritmo de Howard Hinnant)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    (days * 86400 + t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64).max(0) as u64
+}
+
+static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
+
+/// (segundos, nanossegundos) do relógio pedido.
+fn clock(id: u64) -> (u64, u64) {
+    let ticks = crate::interrupts::ticks();
+    let hz = crate::interrupts::TICK_HZ;
+    let mono = (ticks / hz, (ticks % hz) * (1_000_000_000 / hz));
+    match id {
+        0 | 5 | 8 | 11 => {
+            // REALTIME: hora do CMOS no boot + tempo desde o boot (o CMOS só tem segundos)
+            let mut boot = BOOT_UNIX.load(Ordering::Relaxed);
+            if boot == 0 {
+                boot = unix_time().saturating_sub(mono.0);
+                BOOT_UNIX.store(boot, Ordering::Relaxed);
+            }
+            (boot + mono.0, mono.1)
+        }
+        _ => mono,
+    }
+}
+
+fn sys_clock_gettime(id: u64, ts: u64) -> R {
+    let (s, ns) = clock(id);
+    let p = current();
+    put_u64(p, ts, s)?;
+    put_u64(p, ts + 8, ns)?;
+    Ok(0)
+}
+
+fn sys_clock_getres(ts: u64) -> R {
+    if ts != 0 {
+        let p = current();
+        put_u64(p, ts, 0)?;
+        put_u64(p, ts + 8, 1_000_000_000 / crate::interrupts::TICK_HZ)?;
+    }
+    Ok(0)
+}
+
+fn sys_gettimeofday(tv: u64) -> R {
+    if tv != 0 {
+        let (s, ns) = clock(0);
+        let p = current();
+        put_u64(p, tv, s)?;
+        put_u64(p, tv + 8, ns / 1000)?;
+    }
+    Ok(0)
+}
+
+fn sys_time(t: u64) -> R {
+    let (s, _) = clock(0);
+    if t != 0 {
+        put_u64(current(), t, s)?;
+    }
+    Ok(s)
+}
+
+/// Dorme até o tick `until` com as interrupções ligadas (o Ctrl+C continua funcionando).
+fn sleep_until(until: u64) -> R {
+    x86_64::instructions::interrupts::enable();
+    while crate::interrupts::ticks() < until {
+        if super::kill_requested() {
+            x86_64::instructions::interrupts::disable();
+            super::write_output(b"^C\n");
+            super::abort_all(super::SIGINT);
+        }
+        x86_64::instructions::hlt();
+    }
+    x86_64::instructions::interrupts::disable();
+    Ok(0)
+}
+
+fn ticks_of(s: u64, ns: u64) -> u64 {
+    let hz = crate::interrupts::TICK_HZ;
+    s.saturating_mul(hz).saturating_add(ns.div_ceil(1_000_000_000 / hz))
+}
+
+fn sys_nanosleep(req: u64) -> R {
+    let p = current();
+    let (s, ns) = (get_u64(p, req)?, get_u64(p, req + 8)?);
+    sleep_until(crate::interrupts::ticks() + ticks_of(s, ns))
+}
+
+fn sys_clock_nanosleep(id: u64, flags: u64, req: u64) -> R {
+    let p = current();
+    let (s, ns) = (get_u64(p, req)?, get_u64(p, req + 8)?);
+    if flags & 1 != 0 {
+        // TIMER_ABSTIME
+        let (cs, cns) = clock(id);
+        let now = ticks_of(cs, cns);
+        let target = ticks_of(s, ns);
+        sleep_until(crate::interrupts::ticks() + target.saturating_sub(now))
+    } else {
+        sleep_until(crate::interrupts::ticks() + ticks_of(s, ns))
+    }
+}
+
+// ---- Sistema ------------------------------------------------------------------------------------
+
+fn sys_uname(buf: u64) -> R {
+    let b = user_buf(current(), buf, 65 * 6)?;
+    b.fill(0);
+    let fields = ["Linux", "nemonos", "6.1.0-nemonos", "#1 NemonOS", "x86_64", "(none)"];
+    for (i, s) in fields.iter().enumerate() {
+        b[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
+    }
+    // Mostra a versão do NemonOS no campo "version".
+    let v = alloc::format!("#1 NemonOS {}", crate::VERSION);
+    b[3 * 65..3 * 65 + 64].fill(0);
+    b[3 * 65..3 * 65 + v.len().min(64)].copy_from_slice(&v.as_bytes()[..v.len().min(64)]);
+    Ok(0)
+}
+
+fn sys_sysinfo(buf: u64) -> R {
+    let b = user_buf(current(), buf, 112)?;
+    b.fill(0);
+    let up = crate::interrupts::ticks() / crate::interrupts::TICK_HZ;
+    let (free, total) = crate::memory::stats();
+    b[0..8].copy_from_slice(&up.to_le_bytes());
+    b[32..40].copy_from_slice(&total.to_le_bytes());
+    b[40..48].copy_from_slice(&free.to_le_bytes());
+    b[80..82].copy_from_slice(&1u16.to_le_bytes());
+    b[104..108].copy_from_slice(&1u32.to_le_bytes());
+    Ok(0)
+}
+
+fn sys_getrlimit(res: u64, out: u64) -> R {
+    let (cur, max) = match res {
+        3 => (super::STACK_SIZE, super::STACK_SIZE), // RLIMIT_STACK
+        7 => (256, 256),                             // RLIMIT_NOFILE
+        _ => (u64::MAX, u64::MAX),
+    };
+    let p = current();
+    put_u64(p, out, cur)?;
+    put_u64(p, out + 8, max)?;
+    Ok(0)
+}
+
+fn sys_prlimit(res: u64, old: u64) -> R {
+    if old != 0 { sys_getrlimit(res, old) } else { Ok(0) }
+}
+
+fn sys_getresid(a: u64, b: u64, c: u64) -> R {
+    let p = current();
+    for x in [a, b, c] {
+        if x != 0 {
+            user_buf(p, x, 4)?.fill(0);
+        }
+    }
+    Ok(0)
+}
+
+fn sys_sched_getaffinity(len: u64, mask: u64) -> R {
+    if len < 8 {
+        return Err(EINVAL);
+    }
+    let b = user_buf(current(), mask, 8)?;
+    b.copy_from_slice(&1u64.to_le_bytes());
+    Ok(8)
+}
+
+static RNG: AtomicU64 = AtomicU64::new(0);
+
+pub fn fill_random(buf: &mut [u8]) {
+    let mut s = RNG.load(Ordering::Relaxed);
+    if s == 0 {
+        s = unsafe { core::arch::x86_64::_rdtsc() } ^ 0x9E37_79B9_7F4A_7C15;
+    }
+    for chunk in buf.chunks_mut(8) {
+        // xorshift64*
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+    RNG.store(s, Ordering::Relaxed);
+}
+
+fn sys_getrandom(buf: u64, len: u64) -> R {
+    let b = user_buf(current(), buf, len.min(1 << 20))?;
+    fill_random(b);
+    Ok(b.len() as u64)
+}
+
+// ---- Processos ----------------------------------------------------------------------
+
+const CLONE_VM: u64 = 0x100;
+const CLONE_THREAD: u64 = 0x10000;
+const CLONE_SETTLS: u64 = 0x80000;
+const CLONE_PARENT_SETTID: u64 = 0x100000;
+const CLONE_CHILD_SETTID: u64 = 0x1000000;
+
+fn sys_clone(f: &mut SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
+    if flags & CLONE_THREAD != 0 || (flags & CLONE_VM != 0 && stack == 0) {
+        // Threads de verdade ainda não existem.
+        return Err(ENOSYS);
+    }
+    let pid = super::fork(f, stack).map_err(|_| ENOMEM)?;
+    // Agora estamos no filho.
+    let p = current();
+    if flags & CLONE_SETTLS != 0 {
+        unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(tls) };
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        let _ = user_buf(p, ctid, 4).map(|b| b.copy_from_slice(&(pid as u32).to_le_bytes()));
+    }
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        let _ = user_buf(p, ptid, 4).map(|b| b.copy_from_slice(&(pid as u32).to_le_bytes()));
+    }
+    Ok(0)
+}
+
+fn sys_wait4(pid: i64, status: u64, options: u64) -> R {
+    let p = current();
+    match super::reap(p.pid, pid) {
+        Some((cpid, e)) => {
+            if status != 0 {
+                let st: u32 = match e {
+                    Exit::Code(c) => ((c as u32) & 0xff) << 8,
+                    Exit::Signal(s) => (s as u32) & 0x7f,
+                };
+                user_buf(p, status, 4)?.copy_from_slice(&st.to_le_bytes());
+            }
+            Ok(cpid)
+        }
+        None if options & 1 != 0 => Ok(0), // WNOHANG
+        None => Err(ECHILD),
+    }
+}
+
+fn sys_pipe(fds: u64) -> R {
+    let p = current();
+    user_buf(p, fds, 8)?;
+    let pipe: vfs::Pipe = Rc::new(RefCell::new(alloc::collections::VecDeque::new()));
+    let mk = |kind| Rc::new(RefCell::new(OpenFile { kind, path: String::from("pipe:"), offset: 0, flags: vfs::O_RDWR }));
+    let r = alloc_fd(p, mk(Kind::PipeRead(pipe.clone())), 0)?;
+    let w = match alloc_fd(p, mk(Kind::PipeWrite(pipe)), 0) {
+        Ok(w) => w,
+        Err(e) => {
+            p.fds[r as usize] = None;
+            return Err(e);
+        }
+    };
+    let b = user_buf(p, fds, 8)?;
+    b[0..4].copy_from_slice(&(r as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&(w as u32).to_le_bytes());
+    Ok(0)
+}
+
+// ---- execve ---------------------------------------------------------------------------------------
+
+fn user_str_array(p: &mut Process, mut addr: u64) -> Result<Vec<String>, i64> {
+    let mut v = Vec::new();
+    if addr == 0 {
+        return Ok(v);
+    }
+    loop {
+        let ptr = get_u64(p, addr)?;
+        if ptr == 0 {
+            return Ok(v);
+        }
+        if v.len() > 1024 {
+            return Err(EINVAL);
+        }
+        v.push(user_cstr(p, ptr)?);
+        addr += 8;
+    }
+}
+
+fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> R {
+    let p = current();
+    let raw = user_cstr(p, path)?;
+    // Sem caminho: procura em /bin (como o PATH=/bin).
+    let full = if raw.contains('/') { vfs::normalize(&p.cwd, &raw) } else { alloc::format!("/bin/{}", raw) };
+    let argv = user_str_array(p, argv)?;
+    let envp = user_str_array(p, envp)?;
+    let img = match vfs::lookup_follow(&full).map(|(_, n)| n) {
+        Some(vfs::Node::File(d)) => d,
+        Some(vfs::Node::Dir(_)) => return Err(EACCES),
+        Some(_) => return Err(ENOEXEC),
+        None => return Err(ENOENT),
+    };
+    if img.as_slice().get(..4) != Some(b"\x7fELF") {
+        return Err(ENOEXEC);
+    }
+    flush_all();
+    p.exe = full.clone();
+    match super::elf::load(p, img.as_slice(), &full, &argv, &envp) {
+        Ok((entry, sp)) => {
+            unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(0) };
+            *f = SyscallFrame {
+                rax: 0,
+                rdi: 0,
+                rsi: 0,
+                rdx: 0,
+                r10: 0,
+                r8: 0,
+                r9: 0,
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+                r11: 0x202,
+                rcx: entry,
+            };
+            super::set_user_rsp(sp);
+            Ok(0)
+        }
+        Err(e) => {
+            // A imagem antiga já foi desmontada: não dá para voltar.
+            p.write_output(e.as_bytes());
+            p.write_output(b"\n");
+            super::exit_process(Exit::Code(127))
+        }
+    }
+}

@@ -26,6 +26,8 @@ fn main() {
 
     let status = Command::new("qemu-system-x86_64")
         .args([
+            "-cpu",
+            "max",
             "-vga",
             "std",
             "-m",

@@ -209,7 +209,13 @@ pub fn init() {
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         idt.general_protection_fault.set_handler_fn(gpf_handler);
         idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.double_fault.set_handler_fn(double_fault_handler);
+        unsafe {
+            idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(crate::gdt::DOUBLE_FAULT_IST);
+        }
+        idt.divide_error.set_handler_fn(divide_error_handler);
+        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+        idt.x87_floating_point.set_handler_fn(x87_handler);
+        idt.simd_floating_point.set_handler_fn(simd_handler);
         idt[InterruptIndex::Timer as u8].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard as u8].set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Mouse as u8].set_handler_fn(mouse_interrupt_handler);
@@ -403,9 +409,51 @@ pub fn shutdown() -> ! {
     }
 }
 
-extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {}
+/// A exceção veio de um programa Linux rodando em ring 3?
+fn from_user(f: &InterruptStackFrame) -> bool {
+    f.code_segment.0 & 3 == 3
+}
+
+/// Exceção no programa do usuário: mata só o programa, não o sistema.
+fn user_fault(f: &InterruptStackFrame, sig: i32, what: &str) {
+    if from_user(f) {
+        crate::linux::fault_kill(sig, what, None, f.instruction_pointer.as_u64());
+    }
+}
+
+extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+    user_fault(&stack_frame, crate::linux::SIGTRAP, "breakpoint (int3)");
+}
+
+extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
+    user_fault(&stack_frame, crate::linux::SIGFPE, "divisão por zero");
+    crate::serial_println!("[EXC] DIVIDE ERROR\n{:#?}", stack_frame);
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    user_fault(&stack_frame, crate::linux::SIGILL, "instrução inválida");
+    crate::serial_println!("[EXC] INVALID OPCODE\n{:#?}", stack_frame);
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+extern "x86-interrupt" fn x87_handler(stack_frame: InterruptStackFrame) {
+    user_fault(&stack_frame, crate::linux::SIGFPE, "erro de ponto flutuante (x87)");
+}
+
+extern "x86-interrupt" fn simd_handler(stack_frame: InterruptStackFrame) {
+    user_fault(&stack_frame, crate::linux::SIGFPE, "erro de ponto flutuante (SSE)");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
 
 extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
+    user_fault(&stack_frame, crate::linux::SIGSEGV, "proteção geral (GPF)");
     crate::serial_println!("[EXC] GENERAL PROTECTION FAULT err={:#x}\n{:#?}", error_code, stack_frame);
     loop {
         x86_64::instructions::hlt();
@@ -414,6 +462,14 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
 
 extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
     let cr2 = x86_64::registers::control::Cr2::read_raw();
+    // Programa Linux: página sob demanda (mmap/brk/pilha) ou acesso inválido.
+    let present = error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
+    if crate::linux::handle_page_fault(cr2, present) {
+        return;
+    }
+    if from_user(&stack_frame) || (crate::linux::is_running() && cr2 < crate::linux::USER_END) {
+        crate::linux::fault_kill(crate::linux::SIGSEGV, "falha de segmentação", Some(cr2), stack_frame.instruction_pointer.as_u64());
+    }
     crate::serial_println!("[EXC] PAGE FAULT err={:?} cr2={:#x} rip={:#x}", error_code, cr2, stack_frame.instruction_pointer.as_u64());
     // Valores da pilha: ajudam a achar quem chamou (endereços de retorno).
     let sp = stack_frame.stack_pointer.as_u64() as *const u64;
@@ -433,10 +489,14 @@ extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame,
     }
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFrame) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer as u8);
+    }
+    // Programa Linux rodando: é aqui que o Ctrl+C consegue interrompê-lo.
+    if from_user(&stack_frame) {
+        crate::linux::on_timer_from_user();
     }
 }
 
@@ -681,6 +741,11 @@ fn handle_scancode(sc: u8) {
     if let Some(ev) = special {
         DEAD_KEY.store(0, Ordering::Relaxed);
         push_key(ev);
+        return;
+    }
+    if ctrl && !is_e0 && code == 0x2E {
+        // Ctrl+C: interrompe o programa Linux em execução
+        crate::linux::request_kill();
         return;
     }
     if ctrl || alt {

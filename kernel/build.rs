@@ -3,8 +3,112 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {
+    build_doom();
+    build_userland();
+}
+
+/// Compilador C do computador (o mesmo que o crate `cc` usaria).
+fn c_compiler() -> String {
+    std::env::var("CC").unwrap_or_else(|_| String::from("cc"))
+}
+
+/// Programas Linux que vão para /bin dentro do NemonOS.
+///
+/// - `hello`: sem libc, só syscalls (sempre compila se houver gcc/clang).
+/// - `teste`: com a glibc estática (`gcc -static`). Se a libc estática não estiver
+///   instalada (pacote glibc-static em algumas distros), ele é pulado com um aviso.
+/// - tudo o que estiver em `userland/bin/` é copiado como está.
+fn build_userland() {
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("userland");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let cc = c_compiler();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+
+    let hello = out.join("hello");
+    let ok = Command::new(&cc)
+        .args(["-static", "-nostdlib", "-fno-pie", "-no-pie", "-O2", "-fno-stack-protector", "-fno-builtin", "-o"])
+        .arg(&hello)
+        .arg(dir.join("hello.c"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        files.push((String::from("hello"), hello));
+    } else {
+        println!("cargo:warning=userland: não consegui compilar hello.c (falta gcc/clang?)");
+    }
+
+    let teste = out.join("teste");
+    let ok = Command::new(&cc)
+        .args(["-static", "-O2", "-o"])
+        .arg(&teste)
+        .arg(dir.join("teste.c"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        files.push((String::from("teste"), teste));
+    } else {
+        println!("cargo:warning=userland: 'teste' pulado (gcc -static falhou: instale a libc estática, ex. glibc-static)");
+    }
+
+    // BusyBox: se o computador tiver um busybox *estático*, ele entra em /bin
+    // automaticamente (e com ele ~300 comandos: ls, cat, grep, sh...).
+    let has_bb = dir.join("bin/busybox").is_file();
+    if !has_bb {
+        let cands = match std::env::var("NEMONOS_BUSYBOX") {
+            Ok(p) => vec![PathBuf::from(p)],
+            Err(_) => vec![PathBuf::from("/usr/bin/busybox"), PathBuf::from("/bin/busybox"), PathBuf::from("/usr/lib/busybox/busybox-static")],
+        };
+        match cands.iter().find(|p| p.is_file()) {
+            Some(p) if is_static_elf(p) => files.push((String::from("busybox"), p.clone())),
+            Some(p) => println!("cargo:warning=userland: {} é dinâmico; o NemonOS precisa de um busybox estático (veja kernel/userland/bin/LEIA-ME.md)", p.display()),
+            None => {}
+        }
+    }
+    println!("cargo:rerun-if-env-changed=NEMONOS_BUSYBOX");
+
+    if let Ok(rd) = fs::read_dir(dir.join("bin")) {
+        let mut extra: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+        extra.sort();
+        for p in extra {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with(".md") || name.starts_with('.') {
+                continue;
+            }
+            files.push((name, p));
+        }
+    }
+
+    let mut code = String::from("/// Programas embutidos (gerado pelo build.rs).\npub static INITRD: &[(&str, &[u8])] = &[\n");
+    for (name, path) in &files {
+        code.push_str(&format!("    ({:?}, include_bytes!({:?})),\n", name, path.display().to_string()));
+    }
+    code.push_str("];\n");
+    fs::write(out.join("initrd.rs"), code).unwrap();
+
+    println!("cargo:rerun-if-changed=userland");
+    println!("cargo:rerun-if-changed=userland/bin");
+    println!("cargo:rerun-if-env-changed=CC");
+}
+
+/// ELF x86_64 sem PT_INTERP (não precisa de ld.so)?
+fn is_static_elf(p: &std::path::Path) -> bool {
+    let Ok(b) = fs::read(p) else { return false };
+    if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 || u16::from_le_bytes([b[18], b[19]]) != 62 {
+        return false;
+    }
+    let phoff = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes([b[54], b[55]]) as usize;
+    let phnum = u16::from_le_bytes([b[56], b[57]]) as usize;
+    (0..phnum).all(|i| {
+        let o = phoff + i * phentsize;
+        b.get(o..o + 4).is_some_and(|t| u32::from_le_bytes(t.try_into().unwrap()) != 3)
+    })
+}
+
+fn build_doom() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("doom");
     let mut files: Vec<PathBuf> = fs::read_dir(dir.join("src"))
         .expect("pasta kernel/doom/src não encontrada")
