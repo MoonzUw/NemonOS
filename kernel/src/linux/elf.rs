@@ -60,7 +60,36 @@ struct Image {
     top: u64,
     phdr_addr: u64,
     phnum: usize,
-    interp: Option<String>,
+}
+
+/// Confere o cabeçalho sem mapear nada. Devolve o PT_INTERP, se houver.
+pub fn check(img: &[u8]) -> Result<Option<String>, &'static str> {
+    if img.len() < 64 || &img[..4] != b"\x7fELF" {
+        return Err("não é um executável ELF");
+    }
+    if img[4] != 2 || img[5] != 1 || u16_at(img, 18) != Some(62) {
+        return Err("ELF não é x86_64 de 64 bits");
+    }
+    if !matches!(u16_at(img, 16), Some(2 | 3)) {
+        return Err("tipo de ELF não suportado");
+    }
+    let phoff = u64_at(img, 32).ok_or("ELF inválido")? as usize;
+    let phentsize = u16_at(img, 54).ok_or("ELF inválido")? as usize;
+    let phnum = u16_at(img, 56).ok_or("ELF inválido")? as usize;
+    if phentsize < 56 || phnum == 0 || phnum > 64 {
+        return Err("ELF inválido");
+    }
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        if u32_at(img, o).ok_or("ELF cortado")? == PT_INTERP {
+            let off = u64_at(img, o + 8).ok_or("ELF cortado")? as usize;
+            let sz = u64_at(img, o + 32).ok_or("ELF cortado")? as usize;
+            let b = img.get(off..off.checked_add(sz).ok_or("ELF inválido")?).ok_or("ELF cortado")?;
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            return Ok(Some(String::from_utf8_lossy(&b[..end]).into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Mapeia os segmentos PT_LOAD de um ELF em `base` (0 para ET_EXEC).
@@ -95,13 +124,6 @@ fn map_image(p: &mut Process, img: &[u8], base_for_dyn: u64) -> Result<Image, &'
             memsz: u64_at(img, o + 40).ok_or("ELF cortado")?,
         });
     }
-    let mut interp = None;
-    if let Some(h) = phdrs.iter().find(|h| h.kind == PT_INTERP) {
-        let b = img.get(h.offset as usize..(h.offset + h.filesz) as usize).ok_or("ELF cortado")?;
-        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        interp = Some(String::from_utf8_lossy(&b[..end]).into_owned());
-    }
-
     let mut top = 0u64;
     let mut phdr_addr = 0u64;
     for h in &phdrs {
@@ -137,24 +159,35 @@ fn map_image(p: &mut Process, img: &[u8], base_for_dyn: u64) -> Result<Image, &'
     if top == 0 {
         return Err("ELF sem segmentos para carregar");
     }
-    Ok(Image { entry, top, phdr_addr, phnum, interp })
+    Ok(Image { entry, top, phdr_addr, phnum })
 }
 
 /// Carrega o ELF (e o interpretador ld.so, se for dinâmico) no processo e monta a
 /// pilha. Devolve (ponto de entrada, rsp inicial).
 pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[String]) -> Result<(u64, u64), &'static str> {
+    // Valida tudo ANTES de desmontar a imagem atual: um execve que falha (arquivo que
+    // não é ELF, ld.so faltando) devolve erro ao programa em vez de matá-lo.
+    let interp_img = match check(img)? {
+        None => None,
+        Some(ip) => match super::vfs::lookup_follow(&ip).map(|(_, n)| n) {
+            Some(super::vfs::Node::File(d)) => {
+                if check(d.as_slice())?.is_some() {
+                    return Err("o interpretador (ld.so) também é dinâmico");
+                }
+                Some(d)
+            }
+            _ => return Err("programa dinâmico, mas o ld.so dele não está embutido (veja kernel/userland/bin/LEIA-ME.md)"),
+        },
+    };
+
     p.reset_image();
     let main = map_image(p, img, PIE_BASE)?;
     p.brk_start = main.top;
     p.brk = main.top;
-    let (run_entry, at_base) = match &main.interp {
+    let (run_entry, at_base) = match interp_img {
         None => (main.entry, 0),
-        Some(ip) => {
-            let data = match super::vfs::lookup_follow(ip).map(|(_, n)| n) {
-                Some(super::vfs::Node::File(d)) => d,
-                _ => return Err("interpretador do programa (ld.so) não encontrado em /lib"),
-            };
-            let il = map_image(p, data.as_slice(), INTERP_BASE)?;
+        Some(d) => {
+            let il = map_image(p, d.as_slice(), INTERP_BASE)?;
             (il.entry, INTERP_BASE)
         }
     };

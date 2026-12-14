@@ -773,6 +773,8 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         String::from("SHELL=/bin/sh"),
         String::from("TERM=dumb"),
         String::from("LANG=C.UTF-8"),
+        // Sem /etc/ld.so.cache: diz ao ld.so onde estão as bibliotecas embutidas.
+        alloc::format!("LD_LIBRARY_PATH={}", vfs::lib_dirs()),
     ];
     let loaded = elf::load(current(), image.as_slice(), &resolved, argv, &env);
     let code = match loaded {

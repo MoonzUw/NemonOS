@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    printf("== teste da camada Linux do NemonOS (glibc estática) ==\n");
+    printf("== teste da camada Linux do NemonOS (glibc) ==\n");
 
     struct utsname u;
     uname(&u);
@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
 
     double x = 2.0;
     for (int i = 0; i < 5; i++) x = x * 1.5 + 0.25;
-    printf("ponto flutuante: %.4f, sqrt(2)=%.6f\n", x, sqrt(2.0));
+    printf("ponto flutuante: %.4f, sqrt(x)=%.6f\n", x, sqrt(x));
 
     time_t t = time(NULL);
     struct tm *tm = localtime(&t);

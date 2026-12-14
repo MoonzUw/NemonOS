@@ -2,7 +2,11 @@
 
 Qualquer arquivo colocado nesta pasta é embutido no kernel e aparece em `/bin` no NemonOS.
 
-Por enquanto só funcionam **executáveis Linux x86_64 estáticos** (sem `ld.so`).
+Funcionam **executáveis Linux x86_64**, estáticos ou dinâmicos. Para os dinâmicos, o
+build roda `ldd` no programa e embute junto o `ld.so` e as bibliotecas que ele usa
+(`libc.so.6`, `libm.so.6`...), copiadas deste computador, nos mesmos caminhos.
+Se aparecer "o ld.so dele não está embutido", o programa pede um interpretador que não
+existe neste computador (por exemplo, um binário de outra distro).
 Exemplos:
 
 - BusyBox estático: copie o `busybox` para cá e rode `busybox ls /`, `busybox uname -a`,
@@ -13,12 +17,9 @@ Este arquivo (`LEIA-ME.md`) é ignorado.
 
 ## BusyBox automático
 
-Se não houver um `busybox` aqui, o build procura um **estático** no computador
+Se não houver um `busybox` aqui, o build procura um no computador
 (`/usr/bin/busybox`, `/bin/busybox` ou o caminho na variável `NEMONOS_BUSYBOX`) e o
-embute sozinho. Para conferir se o seu é estático: `file $(which busybox)` precisa dizer
-"statically linked". Se for dinâmico, baixe um estático (por exemplo o
-`busybox-x86_64` de https://busybox.net/downloads/binaries/) e coloque nesta pasta com o
-nome `busybox`.
+embute sozinho (se for dinâmico, as bibliotecas dele vêm junto).
 
 Com o BusyBox presente, o NemonOS cria `/bin/ls`, `/bin/cat`, `/bin/sh`... apontando para
 ele (via `busybox --list`), e o Terminal passa a aceitar esses comandos direto.

@@ -33,6 +33,19 @@ fn lib_children(dir: &str) -> Vec<(String, u8)> {
     out
 }
 
+/// Pastas das bibliotecas embutidas, separadas por ':' (para o LD_LIBRARY_PATH).
+pub fn lib_dirs() -> String {
+    let mut dirs: Vec<&str> = Vec::new();
+    for (path, _) in LIBS {
+        if let Some((d, _)) = path.rsplit_once('/') {
+            if !d.is_empty() && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    dirs.join(":")
+}
+
 fn lib_dir_exists(dir: &str) -> bool {
     let prefix = format!("{}/", dir);
     LIBS.iter().any(|(p, _)| p.starts_with(prefix.as_str()))

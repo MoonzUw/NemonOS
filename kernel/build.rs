@@ -102,25 +102,32 @@ fn build_userland() {
     // Bibliotecas que os programas dinâmicos pedem (ld.so, libc.so, libm.so...), nos
     // mesmos caminhos que o `ldd` mostra neste computador.
     let mut libs: Vec<(String, PathBuf)> = Vec::new();
-    for (name, path) in &files {
-        if is_static_elf(path) {
-            continue;
+    let add_lib = |libs: &mut Vec<(String, PathBuf)>, guest: &str, host: &str| {
+        if guest.starts_with('/') && PathBuf::from(host).is_file() && !libs.iter().any(|(p, _)| p == guest) {
+            libs.push((guest.to_string(), PathBuf::from(host)));
         }
+    };
+    for (name, path) in &files {
+        let Some(interp) = elf_interp(path) else { continue };
+        // O caminho que o programa pede no PT_INTERP (ex.: /lib64/ld-linux-x86-64.so.2).
+        // No Arch/CachyOS ele é um link para /usr/lib/...; o include_bytes segue o link.
+        add_lib(&mut libs, &interp, &interp);
         let Ok(o) = Command::new("ldd").arg(path).output() else {
             println!("cargo:warning=userland: sem `ldd`; {} é dinâmico e ficou sem bibliotecas", name);
             continue;
         };
         for line in String::from_utf8_lossy(&o.stdout).lines() {
-            // "libc.so.6 => /usr/lib/libc.so.6 (0x...)" ou "/lib64/ld-linux-x86-64.so.2 (0x...)"
+            // "libc.so.6 => /usr/lib/libc.so.6 (0x...)", "/lib64/ld-linux-x86-64.so.2 (0x...)"
+            // ou (Arch) "/usr/lib64/ld-linux-x86-64.so.2 => /usr/lib/ld-linux-x86-64.so.2 (0x...)".
             let l = line.trim();
-            let target = match l.split_once("=>") {
-                Some((_, r)) => r.trim(),
+            // (o lado esquerdo do "=>" pode não existir no computador; o ld.so pedido pelo
+            // programa já entrou acima pelo PT_INTERP.)
+            let right = match l.split_once("=>") {
+                Some((_, b)) => b.trim(),
                 None => l,
             };
-            let lib = target.split_whitespace().next().unwrap_or("");
-            if lib.starts_with('/') && !libs.iter().any(|(p, _)| p == lib) {
-                libs.push((lib.to_string(), PathBuf::from(lib)));
-            }
+            let right = right.split_whitespace().next().unwrap_or("");
+            add_lib(&mut libs, right, right);
         }
     }
     code.push_str("/// Bibliotecas dos programas dinâmicos (gerado pelo build.rs).\npub static LIBS: &[(&str, &[u8])] = &[\n");
@@ -135,19 +142,26 @@ fn build_userland() {
     println!("cargo:rerun-if-env-changed=CC");
 }
 
-/// ELF x86_64 sem PT_INTERP (não precisa de ld.so)?
-fn is_static_elf(p: &std::path::Path) -> bool {
-    let Ok(b) = fs::read(p) else { return false };
-    if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 || u16::from_le_bytes([b[18], b[19]]) != 62 {
-        return false;
+/// Caminho do interpretador (PT_INTERP) de um ELF dinâmico.
+fn elf_interp(p: &std::path::Path) -> Option<String> {
+    let b = fs::read(p).ok()?;
+    if b.len() < 64 || &b[..4] != b"\x7fELF" {
+        return None;
     }
-    let phoff = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+    let phoff = u64::from_le_bytes(b[32..40].try_into().ok()?) as usize;
     let phentsize = u16::from_le_bytes([b[54], b[55]]) as usize;
     let phnum = u16::from_le_bytes([b[56], b[57]]) as usize;
-    (0..phnum).all(|i| {
+    for i in 0..phnum {
         let o = phoff + i * phentsize;
-        b.get(o..o + 4).is_some_and(|t| u32::from_le_bytes(t.try_into().unwrap()) != 3)
-    })
+        if u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) == 3 {
+            let off = u64::from_le_bytes(b.get(o + 8..o + 16)?.try_into().ok()?) as usize;
+            let sz = u64::from_le_bytes(b.get(o + 32..o + 40)?.try_into().ok()?) as usize;
+            let raw = b.get(off..off + sz)?;
+            let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            return Some(String::from_utf8_lossy(&raw[..end]).into_owned());
+        }
+    }
+    None
 }
 
 fn build_doom() {

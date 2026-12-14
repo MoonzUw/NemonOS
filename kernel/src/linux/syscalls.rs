@@ -1079,8 +1079,11 @@ fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> R {
         Some(_) => return Err(ENOEXEC),
         None => return Err(ENOENT),
     };
-    if img.as_slice().get(..4) != Some(b"\x7fELF") {
-        return Err(ENOEXEC);
+    // Tudo que pode falhar é conferido aqui, antes de desmontar a imagem atual.
+    match super::elf::check(img.as_slice()) {
+        Err(_) => return Err(ENOEXEC),
+        Ok(Some(interp)) if !matches!(vfs::lookup_follow(&interp).map(|(_, n)| n), Some(vfs::Node::File(_))) => return Err(ENOENT),
+        Ok(_) => {}
     }
     flush_all();
     p.exe = full.clone();
