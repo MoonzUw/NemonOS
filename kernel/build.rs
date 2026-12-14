@@ -45,6 +45,7 @@ fn build_userland() {
         .args(["-static", "-O2", "-o"])
         .arg(&teste)
         .arg(dir.join("teste.c"))
+        .arg("-lm")
         .output()
         .is_ok_and(|o| o.status.success());
     if ok {
@@ -62,12 +63,24 @@ fn build_userland() {
             Err(_) => vec![PathBuf::from("/usr/bin/busybox"), PathBuf::from("/bin/busybox"), PathBuf::from("/usr/lib/busybox/busybox-static")],
         };
         match cands.iter().find(|p| p.is_file()) {
-            Some(p) if is_static_elf(p) => files.push((String::from("busybox"), p.clone())),
-            Some(p) => println!("cargo:warning=userland: {} é dinâmico; o NemonOS precisa de um busybox estático (veja kernel/userland/bin/LEIA-ME.md)", p.display()),
+            Some(p) => files.push((String::from("busybox"), p.clone())),
             None => {}
         }
     }
     println!("cargo:rerun-if-env-changed=NEMONOS_BUSYBOX");
+
+    // Mesmo programa, mas dinâmico (usa ld.so + libc.so + libm.so do computador).
+    let teste_dyn = out.join("teste-dyn");
+    let ok = Command::new(&cc)
+        .args(["-O2", "-o"])
+        .arg(&teste_dyn)
+        .arg(dir.join("teste.c"))
+        .arg("-lm")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        files.push((String::from("teste-dyn"), teste_dyn));
+    }
 
     if let Ok(rd) = fs::read_dir(dir.join("bin")) {
         let mut extra: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
@@ -83,6 +96,35 @@ fn build_userland() {
 
     let mut code = String::from("/// Programas embutidos (gerado pelo build.rs).\npub static INITRD: &[(&str, &[u8])] = &[\n");
     for (name, path) in &files {
+        code.push_str(&format!("    ({:?}, include_bytes!({:?})),\n", name, path.display().to_string()));
+    }
+    code.push_str("];\n");
+    // Bibliotecas que os programas dinâmicos pedem (ld.so, libc.so, libm.so...), nos
+    // mesmos caminhos que o `ldd` mostra neste computador.
+    let mut libs: Vec<(String, PathBuf)> = Vec::new();
+    for (name, path) in &files {
+        if is_static_elf(path) {
+            continue;
+        }
+        let Ok(o) = Command::new("ldd").arg(path).output() else {
+            println!("cargo:warning=userland: sem `ldd`; {} é dinâmico e ficou sem bibliotecas", name);
+            continue;
+        };
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            // "libc.so.6 => /usr/lib/libc.so.6 (0x...)" ou "/lib64/ld-linux-x86-64.so.2 (0x...)"
+            let l = line.trim();
+            let target = match l.split_once("=>") {
+                Some((_, r)) => r.trim(),
+                None => l,
+            };
+            let lib = target.split_whitespace().next().unwrap_or("");
+            if lib.starts_with('/') && !libs.iter().any(|(p, _)| p == lib) {
+                libs.push((lib.to_string(), PathBuf::from(lib)));
+            }
+        }
+    }
+    code.push_str("/// Bibliotecas dos programas dinâmicos (gerado pelo build.rs).\npub static LIBS: &[(&str, &[u8])] = &[\n");
+    for (name, path) in &libs {
         code.push_str(&format!("    ({:?}, include_bytes!({:?})),\n", name, path.display().to_string()));
     }
     code.push_str("];\n");

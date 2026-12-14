@@ -15,6 +15,29 @@ use alloc::{format, vec};
 
 include!(concat!(env!("OUT_DIR"), "/initrd.rs"));
 
+/// Filhos diretos de `dir` nas bibliotecas embutidas (LIBS): (nome, tipo).
+fn lib_children(dir: &str) -> Vec<(String, u8)> {
+    let prefix = if dir == "/" { String::from("/") } else { format!("{}/", dir) };
+    let mut out: Vec<(String, u8)> = Vec::new();
+    for (path, _) in LIBS {
+        if let Some(rest) = path.strip_prefix(prefix.as_str()) {
+            let (name, t) = match rest.split_once('/') {
+                Some((first, _)) => (first, DT_DIR),
+                None => (rest, DT_REG),
+            };
+            if !out.iter().any(|(n, _)| n == name) {
+                out.push((String::from(name), t));
+            }
+        }
+    }
+    out
+}
+
+fn lib_dir_exists(dir: &str) -> bool {
+    let prefix = format!("{}/", dir);
+    LIBS.iter().any(|(p, _)| p.starts_with(prefix.as_str()))
+}
+
 /// Comandos do BusyBox (se ele estiver em /bin): cada um vira um link /bin/<nome>.
 static mut APPLETS: Vec<String> = Vec::new();
 
@@ -177,6 +200,12 @@ pub fn lookup(path: &str) -> Option<Node> {
         "/bin/sh" if INITRD.iter().any(|(n, _)| *n == "busybox") => return Some(Node::Link(String::from("/bin/busybox"))),
         _ => {}
     }
+    if let Some((_, d)) = LIBS.iter().find(|(p, _)| *p == path) {
+        return Some(Node::File(FileData::Static(d)));
+    }
+    if lib_dir_exists(path) {
+        return Some(Node::Dir(String::from(path)));
+    }
     if let Some(name) = path.strip_prefix("/bin/") {
         if let Some((_, d)) = INITRD.iter().find(|(n, _)| *n == name) {
             return Some(Node::File(FileData::Static(d)));
@@ -199,7 +228,15 @@ pub fn lookup(path: &str) -> Option<Node> {
 pub fn list_dir(path: &str) -> Vec<(String, u8)> {
     let s = |n: &str, t: u8| (String::from(n), t);
     match path {
-        "/" => vec![s("bin", DT_DIR), s("dev", DT_DIR), s("etc", DT_DIR), s("home", DT_DIR), s("proc", DT_DIR), s("tmp", DT_DIR)],
+        "/" => {
+            let mut v = vec![s("bin", DT_DIR), s("dev", DT_DIR), s("etc", DT_DIR), s("home", DT_DIR), s("proc", DT_DIR), s("tmp", DT_DIR)];
+            for c in lib_children("/") {
+                if !v.iter().any(|(n, _)| *n == c.0) {
+                    v.push(c);
+                }
+            }
+            v
+        }
         "/bin" => {
             let mut v: Vec<(String, u8)> = INITRD.iter().map(|(n, _)| s(n, DT_REG)).collect();
             v.extend(applets().iter().filter(|a| !INITRD.iter().any(|(n, _)| n == a)).map(|a| s(a, DT_LNK)));
@@ -214,7 +251,7 @@ pub fn list_dir(path: &str) -> Vec<(String, u8)> {
             v
         }
         "/proc/self" => vec![s("exe", DT_LNK)],
-        _ => Vec::new(),
+        _ => lib_children(path),
     }
 }
 

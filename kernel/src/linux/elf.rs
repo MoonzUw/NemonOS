@@ -52,9 +52,19 @@ fn write_user(addr: u64, data: &[u8]) {
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len()) };
 }
 
-/// Carrega o ELF no processo (que já precisa estar ativo na tabela de páginas) e monta a
-/// pilha. Devolve (ponto de entrada, rsp inicial).
-pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[String]) -> Result<(u64, u64), &'static str> {
+/// Onde o interpretador (ld.so) é carregado.
+const INTERP_BASE: u64 = 0x70_0000_0000;
+
+struct Image {
+    entry: u64,
+    top: u64,
+    phdr_addr: u64,
+    phnum: usize,
+    interp: Option<String>,
+}
+
+/// Mapeia os segmentos PT_LOAD de um ELF em `base` (0 para ET_EXEC).
+fn map_image(p: &mut Process, img: &[u8], base_for_dyn: u64) -> Result<Image, &'static str> {
     if img.len() < 64 || &img[..4] != b"\x7fELF" {
         return Err("não é um executável ELF");
     }
@@ -63,8 +73,8 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
     }
     let e_type = u16_at(img, 16).ok_or("ELF inválido")?;
     let base = match e_type {
-        2 => 0,        // ET_EXEC: endereços fixos
-        3 => PIE_BASE, // ET_DYN: PIE estático
+        2 => 0,
+        3 => base_for_dyn,
         _ => return Err("tipo de ELF não suportado"),
     };
     let entry = u64_at(img, 24).ok_or("ELF inválido")? + base;
@@ -74,7 +84,6 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
     if phentsize < 56 || phnum == 0 || phnum > 64 {
         return Err("ELF inválido");
     }
-
     let mut phdrs = Vec::new();
     for i in 0..phnum {
         let o = phoff + i * phentsize;
@@ -86,11 +95,12 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
             memsz: u64_at(img, o + 40).ok_or("ELF cortado")?,
         });
     }
-    if phdrs.iter().any(|h| h.kind == PT_INTERP) {
-        return Err("programa dinâmico: o NemonOS ainda só roda binários estáticos (compile com -static)");
+    let mut interp = None;
+    if let Some(h) = phdrs.iter().find(|h| h.kind == PT_INTERP) {
+        let b = img.get(h.offset as usize..(h.offset + h.filesz) as usize).ok_or("ELF cortado")?;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        interp = Some(String::from_utf8_lossy(&b[..end]).into_owned());
     }
-
-    p.reset_image();
 
     let mut top = 0u64;
     let mut phdr_addr = 0u64;
@@ -127,8 +137,28 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
     if top == 0 {
         return Err("ELF sem segmentos para carregar");
     }
-    p.brk_start = top;
-    p.brk = top;
+    Ok(Image { entry, top, phdr_addr, phnum, interp })
+}
+
+/// Carrega o ELF (e o interpretador ld.so, se for dinâmico) no processo e monta a
+/// pilha. Devolve (ponto de entrada, rsp inicial).
+pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[String]) -> Result<(u64, u64), &'static str> {
+    p.reset_image();
+    let main = map_image(p, img, PIE_BASE)?;
+    p.brk_start = main.top;
+    p.brk = main.top;
+    let (run_entry, at_base) = match &main.interp {
+        None => (main.entry, 0),
+        Some(ip) => {
+            let data = match super::vfs::lookup_follow(ip).map(|(_, n)| n) {
+                Some(super::vfs::Node::File(d)) => d,
+                _ => return Err("interpretador do programa (ld.so) não encontrado em /lib"),
+            };
+            let il = map_image(p, data.as_slice(), INTERP_BASE)?;
+            (il.entry, INTERP_BASE)
+        }
+    };
+    let (entry, phdr_addr, phnum) = (main.entry, main.phdr_addr, main.phnum);
 
     // ---- Pilha -----------------------------------------------------------------
     let stack_bottom = STACK_TOP - STACK_SIZE;
@@ -161,7 +191,7 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
         (AT_PHENT, 56),
         (AT_PHNUM, phnum as u64),
         (AT_PAGESZ, PAGE),
-        (AT_BASE, 0),
+        (AT_BASE, at_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, entry),
         (AT_UID, 0),
@@ -199,5 +229,5 @@ pub fn load(p: &mut Process, img: &[u8], path: &str, argv: &[String], envp: &[St
     for (i, w) in words.iter().enumerate() {
         unsafe { *((start + i as u64 * 8) as *mut u64) = *w };
     }
-    Ok((entry, start))
+    Ok((run_entry, start))
 }

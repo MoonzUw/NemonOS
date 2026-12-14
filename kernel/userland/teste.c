@@ -3,6 +3,7 @@
  * Exercita printf, malloc (brk e mmap), arquivos, diretórios, tempo e o ambiente.
  */
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@ int main(int argc, char **argv) {
 
     double x = 2.0;
     for (int i = 0; i < 5; i++) x = x * 1.5 + 0.25;
-    printf("ponto flutuante: %.4f\n", x);
+    printf("ponto flutuante: %.4f, sqrt(2)=%.6f\n", x, sqrt(2.0));
 
     time_t t = time(NULL);
     struct tm *tm = localtime(&t);
