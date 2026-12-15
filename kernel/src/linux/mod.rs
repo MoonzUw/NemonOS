@@ -15,6 +15,9 @@
 //! - sem entrega de sinais (por enquanto). `execve` funciona.
 
 pub mod elf;
+pub mod net;
+pub mod netcalls;
+pub mod poll;
 pub mod sched;
 pub mod signal;
 pub mod syscalls;
@@ -834,6 +837,7 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         }
         ZOMBIES.clear();
     }
+    net::reset();
     set_l4_0(unsafe { SAVED_L4_0 });
     unsafe { Msr::new(MSR_FS_BASE).write(0) };
     CTRL_C.store(0, Ordering::Relaxed);

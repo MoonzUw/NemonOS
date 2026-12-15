@@ -100,6 +100,7 @@ pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFCHR: u32 = 0o020000;
 pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFSOCK: u32 = 0o140000;
 
 pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
@@ -141,11 +142,16 @@ fn etc_file(name: &str) -> Option<String> {
         "passwd" => String::from("root:x:0:0:root:/home:/bin/sh\nnemon:x:0:0:NemonOS:/home:/bin/sh\n"),
         "group" => String::from("root:x:0:\n"),
         "issue" => format!("NemonOS {}\n", crate::VERSION),
+        "hosts" => String::from("127.0.0.1\tlocalhost nemonos\n::1\tlocalhost ip6-localhost\n"),
+        "nsswitch.conf" => String::from("passwd: files\ngroup: files\nhosts: files dns\nservices: files\nprotocols: files\n"),
+        "resolv.conf" => String::from("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"),
+        "services" => String::from("echo 7/tcp\nftp 21/tcp\nssh 22/tcp\ntelnet 23/tcp\nsmtp 25/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp www\nhttps 443/tcp\n"),
+        "protocols" => String::from("ip 0 IP\nicmp 1 ICMP\ntcp 6 TCP\nudp 17 UDP\n"),
         _ => return None,
     })
 }
 
-const ETC_FILES: [&str; 5] = ["group", "hostname", "issue", "os-release", "passwd"];
+const ETC_FILES: [&str; 10] = ["group", "hostname", "hosts", "issue", "nsswitch.conf", "os-release", "passwd", "protocols", "resolv.conf", "services"];
 
 /// Arquivos do /proc, gerados na hora.
 fn proc_file(name: &str) -> Option<String> {
@@ -303,6 +309,9 @@ pub enum Kind {
     /// quem escreve sempre termina antes de quem lê: o buffer pode ser simples.
     PipeRead(Pipe),
     PipeWrite(Pipe),
+    Socket(super::net::SockRef),
+    Epoll(alloc::rc::Rc<core::cell::RefCell<super::poll::Epoll>>),
+    EventFd(alloc::rc::Rc<core::cell::RefCell<super::poll::EventFd>>),
 }
 
 #[derive(Default)]

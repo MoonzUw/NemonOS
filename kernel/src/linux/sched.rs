@@ -194,6 +194,8 @@ pub struct Thread {
     pub restartable: bool,
     /// Prazo da espera "reinício" (poll, epoll_wait, sigtimedwait...).
     pub wait_deadline: Option<u64>,
+    /// select: cópia dos conjuntos pedidos (o select os sobrescreve a cada tentativa).
+    pub select_saved: Option<[Vec<u8>; 3]>,
 }
 
 impl Thread {
@@ -213,6 +215,7 @@ impl Thread {
             restart_wait: false,
             restartable: false,
             wait_deadline: None,
+            select_saved: None,
         }
     }
 

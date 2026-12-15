@@ -97,6 +97,20 @@ fn build_userland() {
         println!("cargo:warning=userland: não consegui compilar sinais.c");
     }
 
+    // Teste de rede (sockets, poll, epoll), dinâmico.
+    let rede = out.join("rede");
+    let ok = Command::new(&cc)
+        .args(["-O1", "-pthread", "-o"])
+        .arg(&rede)
+        .arg(dir.join("rede.c"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        files.push((String::from("rede"), rede));
+    } else {
+        println!("cargo:warning=userland: não consegui compilar rede.c");
+    }
+
     // Mesmo programa, mas dinâmico (usa ld.so + libc.so + libm.so do computador).
     let teste_dyn = out.join("teste-dyn");
     let ok = Command::new(&cc)

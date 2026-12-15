@@ -53,7 +53,7 @@ const AT_REMOVEDIR: u64 = 0x200;
 type R = Result<u64, i64>;
 
 /// Tamanho máximo do conteúdo de um pipe.
-const PIPE_MAX: usize = 1024 * 1024;
+pub const PIPE_MAX: usize = 1024 * 1024;
 /// Liga para ver todas as syscalls na serial (útil para descobrir o que um programa novo precisa).
 const TRACE: bool = false;
 
@@ -62,8 +62,35 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
     let nr = f.rax;
     let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
     let r = match nr {
-        0 => sys_read(f, a[0], a[1], a[2]),
+        0 => sys_read(a[0], a[1], a[2]),
         1 => sys_write(a[0], a[1], a[2]),
+        7 => super::poll::sys_poll(a[0], a[1], a[2] as i32 as i64),
+        23 => super::poll::sys_select(a[0], a[1], a[2], a[3], a[4]),
+        41 => super::netcalls::sys_socket(a[0], a[1], a[2]),
+        42 => super::netcalls::sys_connect(a[0], a[1], a[2]),
+        43 => super::netcalls::sys_accept(a[0], a[1], a[2], 0),
+        288 => super::netcalls::sys_accept(a[0], a[1], a[2], a[3]),
+        44 => super::netcalls::sys_sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+        45 => super::netcalls::sys_recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+        46 => super::netcalls::sys_sendmsg(a[0], a[1], a[2]),
+        47 => super::netcalls::sys_recvmsg(a[0], a[1], a[2]),
+        48 => super::netcalls::sys_shutdown(a[0], a[1]),
+        49 => super::netcalls::sys_bind(a[0], a[1], a[2]),
+        50 => super::netcalls::sys_listen(a[0], a[1]),
+        51 => super::netcalls::sys_getsockname(a[0], a[1], a[2]),
+        52 => super::netcalls::sys_getpeername(a[0], a[1], a[2]),
+        53 => super::netcalls::sys_socketpair(a[0], a[1], a[2], a[3]),
+        54 => super::netcalls::sys_setsockopt(a[0], a[1], a[2], a[3], a[4]),
+        55 => super::netcalls::sys_getsockopt(a[0], a[1], a[2], a[3], a[4]),
+        213 => super::poll::sys_epoll_create(0),
+        291 => super::poll::sys_epoll_create(a[0]),
+        233 => super::poll::sys_epoll_ctl(a[0], a[1], a[2], a[3]),
+        232 | 281 => super::poll::sys_epoll_wait(a[0], a[1], a[2], a[3] as i32 as i64),
+        441 => super::poll::sys_epoll_pwait2(a[0], a[1], a[2], a[3]),
+        270 => super::poll::sys_pselect6(a[0], a[1], a[2], a[3], a[4]),
+        271 => super::poll::sys_ppoll(a[0], a[1], a[2]),
+        284 => super::poll::sys_eventfd(a[0], 0),
+        290 => super::poll::sys_eventfd(a[0], a[1]),
         2 => sys_openat(AT_FDCWD as u64, a[0], a[1], a[2]),
         3 => sys_close(a[0]),
         4 | 6 => sys_newfstatat(AT_FDCWD as u64, a[0], a[1], 0),
@@ -153,8 +180,8 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         269 | 439 => sys_faccessat(a[0], a[1]),
         273 => Ok(0), // set_robust_list
         292 => sys_dup2(a[0], a[1]),
-        22 => sys_pipe(a[0]),
-        293 => sys_pipe(a[0]),
+        22 => sys_pipe(a[0], 0),
+        293 => sys_pipe(a[0], a[1]),
         302 => sys_prlimit(a[2], a[3]),
         318 => sys_getrandom(a[0], a[1]),
         332 => Err(ENOSYS), // statx: a libc cai para newfstatat
@@ -165,6 +192,12 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
             Err(ENOSYS)
         }
     };
+    // Espera: a syscall já soltou tudo; agora a thread sai da CPU e roda de novo depois.
+    if r == Err(super::poll::ERESTART) {
+        let t = sched::me(current());
+        let (restartable, deadline) = (t.restartable, t.wait_deadline);
+        sched::block_restart(f, State::Sleep(crate::interrupts::ticks() + 1), restartable, deadline);
+    }
     if TRACE { crate::serial_println!("[sc] {}({:#x},{:#x},{:#x},{:#x}) = {:?}", nr, a[0], a[1], a[2], a[3], r); }
     f.rax = match r {
         Ok(v) => v,
@@ -236,6 +269,11 @@ fn get_fd(p: &Process, fd: u64) -> Result<FileRef, i64> {
     p.fds.get(fd as usize).and_then(|f| f.clone()).ok_or(EBADF)
 }
 
+/// Coloca um arquivo novo no menor descritor livre.
+pub fn install_fd(p: &mut Process, f: OpenFile) -> Result<u64, i64> {
+    alloc_fd(p, Rc::new(RefCell::new(f)), 0)
+}
+
 fn alloc_fd(p: &mut Process, f: FileRef, min: usize) -> Result<u64, i64> {
     for i in min..p.fds.len() {
         if p.fds[i].is_none() {
@@ -303,6 +341,7 @@ fn read_into(f: &mut OpenFile, buf: &mut [u8], at: Option<u64>) -> R {
             return Ok(n as u64);
         }
         Kind::PipeWrite(_) => return Err(EBADF),
+        Kind::Socket(_) | Kind::EventFd(_) | Kind::Epoll(_) => return Err(EINVAL),
     };
     if at.is_none() {
         f.offset += n as u64;
@@ -360,24 +399,87 @@ fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
     Ok(data.len() as u64)
 }
 
-fn sys_read(frame: &SyscallFrame, fd: u64, buf: u64, len: u64) -> R {
+/// read em qualquer tipo de arquivo, com espera para sockets, pipes e eventfd.
+fn do_read(p: &mut Process, f: &FileRef, buf: &mut [u8]) -> R {
+    use super::poll;
+    enum K {
+        Sock(super::net::SockRef),
+        Ev(Rc<RefCell<poll::EventFd>>),
+        PipeEmpty,
+        Plain,
+    }
+    let (k, nb) = {
+        let b = f.borrow();
+        let k = match &b.kind {
+            Kind::Socket(s) => K::Sock(s.clone()),
+            Kind::EventFd(e) => K::Ev(e.clone()),
+            Kind::PipeRead(pipe) => {
+                let q = pipe.borrow();
+                if q.data.is_empty() && q.writers > 0 && !buf.is_empty() { K::PipeEmpty } else { K::Plain }
+            }
+            _ => K::Plain,
+        };
+        (k, poll::is_nonblock(&b))
+    };
+    match k {
+        K::Sock(s) => super::netcalls::recv_common(&s, nb, buf, 0).map(|(n, _, _)| n),
+        K::Ev(e) => match poll::eventfd_read(&e, buf) {
+            Err(EAGAIN) => Err(poll::wait_or_eagain(nb)),
+            r => r,
+        },
+        K::PipeEmpty if nb => Err(EAGAIN),
+        // Quem escreve é outra thread deste processo: espera. Se for um processo pai
+        // parado no fork (o filho roda até o fim), esperar travaria: fim de arquivo.
+        K::PipeEmpty if sched::others_alive(p) => Err(poll::wait_or_eagain(false)),
+        K::PipeEmpty => Ok(0),
+        K::Plain => read_into(&mut f.borrow_mut(), buf, None),
+    }
+}
+
+/// write em qualquer tipo de arquivo, com espera para sockets, pipes cheios e eventfd.
+fn do_write(p: &mut Process, f: &FileRef, data: &[u8]) -> R {
+    use super::poll;
+    enum K {
+        Sock(super::net::SockRef),
+        Ev(Rc<RefCell<poll::EventFd>>),
+        PipeFull(usize),
+        Plain,
+    }
+    let (k, nb) = {
+        let b = f.borrow();
+        let k = match &b.kind {
+            Kind::Socket(s) => K::Sock(s.clone()),
+            Kind::EventFd(e) => K::Ev(e.clone()),
+            Kind::PipeWrite(pipe) => {
+                let q = pipe.borrow();
+                if q.readers > 0 && q.data.len() + data.len() > PIPE_MAX && sched::others_alive(p) {
+                    K::PipeFull(PIPE_MAX.saturating_sub(q.data.len()))
+                } else {
+                    K::Plain
+                }
+            }
+            _ => K::Plain,
+        };
+        (k, poll::is_nonblock(&b))
+    };
+    match k {
+        K::Sock(s) => super::netcalls::send_common(&s, nb, data, None, 0),
+        K::Ev(e) => match poll::eventfd_write(&e, data) {
+            Err(EAGAIN) => Err(poll::wait_or_eagain(nb)),
+            r => r,
+        },
+        // Pipe cheio e quem lê é outra thread: escreve o que cabe, ou espera.
+        K::PipeFull(room) if room > 0 => write_from(p, &mut f.borrow_mut(), &data[..room]),
+        K::PipeFull(_) => Err(poll::wait_or_eagain(nb)),
+        K::Plain => write_from(p, &mut f.borrow_mut(), data),
+    }
+}
+
+fn sys_read(fd: u64, buf: u64, len: u64) -> R {
     let p = current();
     let f = get_fd(p, fd)?;
     let b = user_buf(p, buf, len)?;
-    // Pipe vazio com alguém que ainda pode escrever (outra thread deste processo):
-    // espera um tick e tenta a syscall de novo.
-    let wait = match &f.borrow().kind {
-        Kind::PipeRead(pipe) => {
-            let q = pipe.borrow();
-            q.data.is_empty() && q.writers > 0 && len > 0 && sched::others_alive(p)
-        }
-        _ => false,
-    };
-    if wait {
-        drop(f);
-        sched::block_restart(frame, State::Sleep(crate::interrupts::ticks() + 1), true, None);
-    }
-    read_into(&mut f.borrow_mut(), b, None)
+    do_read(p, &f, b)
 }
 
 fn sys_pread(fd: u64, buf: u64, len: u64, off: u64) -> R {
@@ -391,7 +493,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> R {
     let p = current();
     let f = get_fd(p, fd)?;
     let data = user_buf(p, buf, len)?;
-    write_from(p, &mut f.borrow_mut(), data)
+    do_write(p, &f, data)
 }
 
 /// sendfile: copia de um arquivo para outro dentro do kernel (o `cat` do BusyBox usa).
@@ -428,7 +530,16 @@ fn sys_writev(fd: u64, iov: u64, cnt: u64) -> R {
     let mut total = 0;
     for (base, len) in iovecs(p, iov, cnt)? {
         let data = user_buf(p, base, len)?;
-        total += write_from(p, &mut f.borrow_mut(), data)?;
+        match do_write(p, &f, data) {
+            Ok(n) => {
+                total += n;
+                if n < len {
+                    break;
+                }
+            }
+            Err(e) if total == 0 => return Err(e),
+            Err(_) => break,
+        }
     }
     Ok(total)
 }
@@ -439,10 +550,15 @@ fn sys_readv(fd: u64, iov: u64, cnt: u64) -> R {
     let mut total = 0;
     for (base, len) in iovecs(p, iov, cnt)? {
         let b = user_buf(p, base, len)?;
-        let n = read_into(&mut f.borrow_mut(), b, None)?;
-        total += n;
-        if n < len {
-            break;
+        match do_read(p, &f, b) {
+            Ok(n) => {
+                total += n;
+                if n < len {
+                    break;
+                }
+            }
+            Err(e) if total == 0 => return Err(e),
+            Err(_) => break,
         }
     }
     Ok(total)
@@ -452,7 +568,7 @@ fn sys_lseek(fd: u64, off: i64, whence: u64) -> R {
     let p = current();
     let f = get_fd(p, fd)?;
     let mut f = f.borrow_mut();
-    if f.is_tty() || matches!(f.kind, Kind::PipeRead(_) | Kind::PipeWrite(_)) {
+    if f.is_tty() || matches!(f.kind, Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::Socket(_) | Kind::Epoll(_) | Kind::EventFd(_)) {
         return Err(ESPIPE);
     }
     let base = match whence {
@@ -491,6 +607,8 @@ fn stat_open(f: &OpenFile) -> (u32, u64) {
         Kind::Static(_) => (vfs::S_IFREG | 0o755, f.size()),
         Kind::Data { .. } => (vfs::S_IFREG | 0o644, f.size()),
         Kind::PipeRead(_) | Kind::PipeWrite(_) => (vfs::S_IFIFO | 0o600, 0),
+        Kind::Socket(_) => (vfs::S_IFSOCK | 0o777, 0),
+        Kind::Epoll(_) | Kind::EventFd(_) => (0o600, 0),
     }
 }
 
@@ -651,8 +769,14 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
     match cmd {
         0 | 1030 => sys_dup(fd, arg as usize), // F_DUPFD, F_DUPFD_CLOEXEC
         1 | 2 => Ok(0),                        // F_GETFD / F_SETFD
-        3 => Ok(f.borrow().flags as u64),      // F_GETFL
-        4 => Ok(0),                            // F_SETFL
+        3 => Ok(f.borrow().flags as u64), // F_GETFL
+        4 => {
+            // F_SETFL: só O_APPEND e O_NONBLOCK podem mudar
+            let mut b = f.borrow_mut();
+            let keep = b.flags & !(vfs::O_APPEND | super::poll::O_NONBLOCK);
+            b.flags = keep | (arg as u32 & (vfs::O_APPEND | super::poll::O_NONBLOCK));
+            Ok(0)
+        }
         _ => Err(EINVAL),
     }
 }
@@ -660,6 +784,31 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> R {
 fn sys_ioctl(fd: u64, req: u64, arg: u64) -> R {
     let p = current();
     let f = get_fd(p, fd)?;
+    match req {
+        0x5421 => {
+            // FIONBIO: liga/desliga não bloqueante
+            let on = sched::get_u32(p, arg).ok_or(EFAULT)? != 0;
+            let mut b = f.borrow_mut();
+            if on {
+                b.flags |= super::poll::O_NONBLOCK;
+            } else {
+                b.flags &= !super::poll::O_NONBLOCK;
+            }
+            return Ok(0);
+        }
+        0x541B => {
+            // FIONREAD: quantos bytes dá para ler agora
+            let n = match &f.borrow().kind {
+                Kind::PipeRead(q) => q.borrow().data.len(),
+                Kind::Socket(s) => s.borrow().available(),
+                Kind::Data { .. } | Kind::Static(_) => f.borrow().size().saturating_sub(f.borrow().offset) as usize,
+                _ => 0,
+            };
+            user_buf(p, arg, 4)?.copy_from_slice(&(n as u32).to_le_bytes());
+            return Ok(0);
+        }
+        _ => {}
+    }
     if !f.borrow().is_tty() {
         return Err(ENOTTY);
     }
@@ -1111,11 +1260,12 @@ fn sys_wait4(pid: i64, status: u64, options: u64) -> R {
     }
 }
 
-fn sys_pipe(fds: u64) -> R {
+fn sys_pipe(fds: u64, flags: u64) -> R {
     let p = current();
     user_buf(p, fds, 8)?;
     let pipe: vfs::Pipe = Rc::new(RefCell::new(vfs::PipeBuf::default()));
-    let mk = |kind| Rc::new(RefCell::new(OpenFile { kind, path: String::from("pipe:"), offset: 0, flags: vfs::O_RDWR }));
+    let fl = vfs::O_RDWR | (flags as u32 & super::poll::O_NONBLOCK);
+    let mk = |kind| Rc::new(RefCell::new(OpenFile { kind, path: String::from("pipe:"), offset: 0, flags: fl }));
     let r = alloc_fd(p, mk(Kind::PipeRead(pipe.clone())), 0)?;
     pipe.borrow_mut().writers += 1;
     pipe.borrow_mut().readers += 1;
