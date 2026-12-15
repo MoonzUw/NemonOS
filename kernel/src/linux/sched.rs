@@ -11,7 +11,9 @@
 //! - **Ninguém pronto**: o kernel espera com `hlt` até um sleep/timeout vencer. Se todas
 //!   as threads esperam umas pelas outras sem prazo, é um deadlock: o processo é morto.
 
+use super::signal::{self, AltStack, SigInfo};
 use super::{Exit, Process, SyscallFrame, current};
+use alloc::vec::Vec;
 use alloc::boxed::Box;
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -88,7 +90,7 @@ impl TrapFrame {
 
 /// Área do XSAVE/FXSAVE (registradores x87, SSE e AVX).
 #[repr(C, align(64))]
-pub struct Fpu([u8; 4096]);
+pub struct Fpu(pub [u8; 4096]);
 
 static HAS_XSAVE: AtomicBool = AtomicBool::new(false);
 
@@ -104,6 +106,33 @@ pub fn take_stats() -> (u64, u64, u64) {
 
 pub fn set_has_xsave(v: bool) {
     HAS_XSAVE.store(v, Ordering::Relaxed);
+}
+
+static FPU_SIZE: AtomicU64 = AtomicU64::new(512);
+static XCR0: AtomicU64 = AtomicU64::new(3);
+
+/// Tamanho do estado SSE/AVX que vai no quadro de sinal (XSAVE do XCR0 atual ou 512).
+pub fn fpu_size() -> u64 {
+    FPU_SIZE.load(Ordering::Relaxed)
+}
+
+pub fn set_fpu_layout(size: u64, xcr0: u64) {
+    FPU_SIZE.store(size.clamp(512, 4096), Ordering::Relaxed);
+    XCR0.store(xcr0, Ordering::Relaxed);
+}
+
+/// Deixa um estado SSE/AVX vindo do programa (rt_sigreturn) seguro para o xrstor:
+/// um cabeçalho inválido faria o xrstor falhar dentro do kernel.
+pub fn sanitize_fpu(a: &mut Fpu) {
+    // MXCSR: só os bits válidos
+    let mxcsr = u32::from_le_bytes(a.0[24..28].try_into().unwrap()) & 0xFFFF;
+    a.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    a.0[28..32].copy_from_slice(&0xFFFFu32.to_le_bytes());
+    if HAS_XSAVE.load(Ordering::Relaxed) {
+        let bv = u64::from_le_bytes(a.0[512..520].try_into().unwrap()) & XCR0.load(Ordering::Relaxed);
+        a.0[512..520].copy_from_slice(&bv.to_le_bytes());
+        a.0[520..576].fill(0); // XCOMP_BV e reservados
+    }
 }
 
 fn fpu_save(a: &mut Fpu) {
@@ -136,6 +165,8 @@ pub enum State {
     Sleep(u64),
     /// Esperando um FUTEX_WAKE no endereço (ou o prazo vencer).
     Futex { addr: u64, deadline: Option<u64> },
+    /// pause / sigsuspend: só um sinal acorda.
+    Pause,
     Dead,
 }
 
@@ -150,6 +181,19 @@ pub struct Thread {
     /// CLONE_CHILD_CLEARTID / set_tid_address: zerado e acordado quando a thread sai
     /// (é assim que o pthread_join sabe que a thread terminou).
     pub clear_tid: u64,
+    /// Sinais bloqueados (bit n-1 = sinal n).
+    pub sigmask: u64,
+    /// Sinais enviados a esta thread e ainda não entregues.
+    pub sig_pending: Vec<SigInfo>,
+    pub altstack: AltStack,
+    /// rt_sigsuspend: máscara a restaurar depois do handler.
+    pub saved_mask: Option<u64>,
+    /// `ctx` está parado numa espera "reinício" (a syscall roda de novo ao voltar).
+    pub restart_wait: bool,
+    /// ... e essa syscall pode ser reiniciada depois de um handler com SA_RESTART.
+    pub restartable: bool,
+    /// Prazo da espera "reinício" (poll, epoll_wait, sigtimedwait...).
+    pub wait_deadline: Option<u64>,
 }
 
 impl Thread {
@@ -162,6 +206,13 @@ impl Thread {
             fpu_valid: false,
             state: State::Running,
             clear_tid: 0,
+            sigmask: 0,
+            sig_pending: Vec::new(),
+            altstack: AltStack::default(),
+            saved_mask: None,
+            restart_wait: false,
+            restartable: false,
+            wait_deadline: None,
         }
     }
 
@@ -274,6 +325,10 @@ unsafe extern "C" fn resume_trap_raw(frame: *const TrapFrame) -> ! {
 /// Volta para ring 3 no estado `ctx`. A pilha do kernel atual é abandonada.
 pub fn resume(mut ctx: TrapFrame) -> ! {
     ctx.sanitize();
+    // Um rip não canônico faria o próprio iretq falhar (dentro do kernel).
+    if ctx.rip >= 0x8000_0000_0000 {
+        super::fault_kill(signal::SIGSEGV, "salto para endereço inválido", Some(ctx.rip), ctx.rip);
+    }
     unsafe {
         RESUME_TRAP = ctx;
         resume_trap_raw(core::ptr::addr_of!(RESUME_TRAP))
@@ -286,7 +341,9 @@ fn switch_to(p: &mut Process, i: usize) -> ! {
     let t = &mut p.threads[i];
     t.state = State::Running;
     t.load_cpu();
-    resume(t.ctx)
+    let mut ctx = t.ctx;
+    signal::prepare(&mut ctx);
+    resume(ctx)
 }
 
 /// Escolhe a próxima thread pronta e pula para ela. Sem nenhuma pronta, espera com as
@@ -303,20 +360,20 @@ pub fn schedule() -> ! {
         }
 
         wake_timers(p, ticks());
+        signal::check_itimer(p);
         if let Some(i) = pick_next(p) {
             switch_to(p, i);
         }
-        let can_wake = p.threads.iter().any(|t| matches!(t.state, State::Sleep(_) | State::Futex { deadline: Some(_), .. }));
+        // Pause espera um sinal (do alarm, do Ctrl+C...): não é deadlock.
+        let can_wake = p.itimer.is_some()
+            || p.threads.iter().any(|t| matches!(t.state, State::Sleep(_) | State::Futex { deadline: Some(_), .. } | State::Pause));
         if !can_wake {
             super::write_output(b"[deadlock: todas as threads esperam umas pelas outras]\n");
             super::exit_process(Exit::Signal(SIGKILL));
         }
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
-        if super::kill_requested() {
-            super::write_output(b"^C\n");
-            super::abort_all(super::SIGINT);
-        }
+        super::poll_ctrl_c();
     }
 }
 
@@ -335,31 +392,57 @@ pub fn block(f: &SyscallFrame, state: State, ret: u64) -> ! {
 }
 
 /// Como `block`, mas quando a thread voltar ela executa a mesma syscall de novo
-/// (usado pelo `read` de um pipe vazio).
-pub fn block_restart(f: &SyscallFrame, state: State) -> ! {
+/// (read de pipe/socket vazio, accept, poll, epoll_wait...). `restartable`: depois de
+/// um handler com SA_RESTART ela é reiniciada (read, accept); senão devolve -EINTR
+/// (poll, select, epoll_wait). `deadline` fica guardado para a próxima tentativa.
+pub fn block_restart(f: &SyscallFrame, state: State, restartable: bool, deadline: Option<u64>) -> ! {
     let p = current();
     let rsp = super::user_rsp();
     let t = me(p);
     t.ctx = TrapFrame::from_syscall(f, rsp);
     t.ctx.rip -= 2; // a instrução `syscall` tem 2 bytes
     t.ctx.rax = f.rax; // número da syscall (o dispatch ainda não escreveu o resultado)
+    t.restart_wait = true;
+    t.restartable = restartable;
+    t.wait_deadline = deadline;
     t.save_cpu();
     t.state = state;
     schedule()
 }
 
-/// Timer interrompeu código de ring 3: Ctrl+C, despertadores e preempção.
+/// Prazo de uma espera que pode ser reiniciada: na primeira vez é `fresh`; quando a
+/// syscall roda de novo (depois de `block_restart`) é o prazo guardado.
+pub fn wait_deadline(p: &mut Process, fresh: Option<u64>) -> Option<u64> {
+    let t = me(p);
+    if t.restart_wait { t.wait_deadline } else { fresh }
+}
+
+/// Thread que acabou de reexecutar uma syscall "reinício" e terminou.
+pub fn end_restart(p: &mut Process) {
+    me(p).restart_wait = false;
+}
+
+/// Timer interrompeu código de ring 3: Ctrl+C, despertadores, preempção e sinais.
 pub fn on_timer_user(frame: &mut TrapFrame) {
-    if super::kill_requested() {
-        super::write_output(b"^C\n");
-        super::abort_all(super::SIGINT);
-    }
+    super::poll_ctrl_c();
     if !super::is_running() {
         return;
     }
     let p = current();
     let now = ticks();
     wake_timers(p, now);
+    signal::check_itimer(p);
+    preempt(p, frame, now);
+    // Sinal para a thread que está (ou acabou de entrar) na CPU.
+    if signal::has_deliverable(p) {
+        let mut ctx = *frame;
+        signal::prepare(&mut ctx);
+        ctx.sanitize();
+        *frame = ctx;
+    }
+}
+
+fn preempt(p: &mut Process, frame: &mut TrapFrame, now: u64) {
     if now.wrapping_sub(p.slice_start) < SLICE {
         return;
     }
@@ -413,6 +496,8 @@ pub fn spawn_thread(f: &SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u
     }
     let tid = super::new_pid();
     let mut t = Thread::new(tid);
+    // Herda a máscara de sinais de quem criou (como no Linux).
+    t.sigmask = me(p).sigmask;
     t.ctx = TrapFrame::from_syscall(f, if stack != 0 { stack } else { super::user_rsp() });
     t.ctx.rax = 0;
     // A thread nova herda SSE/AVX de quem a criou.

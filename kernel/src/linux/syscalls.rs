@@ -42,6 +42,7 @@ pub mod errno {
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
+    pub const EPIPE: i64 = 32;
 }
 use errno::*;
 
@@ -53,7 +54,6 @@ type R = Result<u64, i64>;
 
 /// Tamanho máximo do conteúdo de um pipe.
 const PIPE_MAX: usize = 1024 * 1024;
-const SIGPIPE: i32 = 13;
 /// Liga para ver todas as syscalls na serial (útil para descobrir o que um programa novo precisa).
 const TRACE: bool = false;
 
@@ -73,8 +73,17 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         10 => Ok(0), // mprotect: todas as páginas ficam leitura/escrita
         11 => sys_munmap(a[0], a[1]),
         12 => sys_brk(a[0]),
-        13 => sys_rt_sigaction(a[2]),
-        14 => sys_rt_sigprocmask(a[2], a[3]),
+        13 => super::signal::sys_rt_sigaction(a[0], a[1], a[2], a[3]),
+        14 => super::signal::sys_rt_sigprocmask(a[0], a[1], a[2], a[3]),
+        15 => super::signal::sigreturn(f),
+        34 => super::signal::sys_pause(f),
+        36 => super::signal::sys_getitimer(a[0], a[1]),
+        37 => super::signal::sys_alarm(a[0]),
+        38 => super::signal::sys_setitimer(a[0], a[1], a[2]),
+        127 => super::signal::sys_rt_sigpending(a[0], a[1]),
+        128 => super::signal::sys_rt_sigtimedwait(f, a[0], a[1], a[2], a[3]),
+        129 => super::signal::sys_kill(a[0], a[1]), // rt_sigqueueinfo
+        130 => super::signal::sys_rt_sigsuspend(f, a[0], a[1]),
         16 => sys_ioctl(a[0], a[1], a[2]),
         17 => sys_pread(a[0], a[1], a[2], a[3]),
         19 => sys_readv(a[0], a[1], a[2]),
@@ -97,9 +106,9 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
             super::exit_process(Exit::Code(a[0] as i32))
         }
         61 => sys_wait4(a[0] as i64, a[1], a[2]),
-        62 => sys_kill(a[0], a[1]),
-        200 => sys_tkill(a[0], a[1]),
-        234 => sys_tkill(a[1], a[2]),
+        62 => super::signal::sys_kill(a[0], a[1]),
+        200 => super::signal::sys_tkill(a[0], a[1]),
+        234 => super::signal::sys_tkill(a[1], a[2]),
         63 => sys_uname(a[0]),
         72 => sys_fcntl(a[0], a[1], a[2]),
         74 | 75 => Ok(0), // fsync, fdatasync
@@ -121,7 +130,7 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         105 | 106 | 113 | 114 | 117 | 119 => Ok(0), // setuid & cia
         115 => Ok(0),                   // getgroups
         118 | 120 => sys_getresid(a[0], a[1], a[2]),
-        131 => Ok(0), // sigaltstack
+        131 => super::signal::sys_sigaltstack(a[0], a[1]),
         157 => Ok(0), // prctl
         158 => sys_arch_prctl(a[0], a[1]),
         160 => Ok(0), // setrlimit
@@ -161,6 +170,10 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         Ok(v) => v,
         Err(e) => (-e) as u64,
     };
+    // A syscall terminou de verdade (não foi para uma espera "reinício").
+    sched::end_restart(current());
+    // Sinal pendente para esta thread? Entrega antes de voltar ao programa.
+    super::signal::on_syscall_exit(f);
 }
 
 // ---- Acesso à memória do programa -------------------------------------------------------
@@ -330,12 +343,15 @@ fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
         Kind::Dir { .. } => return Err(EISDIR),
         Kind::PipeWrite(pipe) => {
             let mut q = pipe.borrow_mut();
-            if q.data.len() + data.len() > PIPE_MAX {
+            if q.readers == 0 || q.data.len() + data.len() > PIPE_MAX {
                 // Quem lê só roda depois que quem escreve termina; um escritor sem fim
                 // (ex.: `yes | head`) ganharia memória para sempre. Como no Linux quando
                 // o leitor fecha o pipe: SIGPIPE.
                 drop(q);
-                super::exit_process(Exit::Signal(SIGPIPE));
+                let p = current();
+                let cur = p.cur;
+                super::signal::send_thread(p, cur, super::signal::SigInfo::new(super::signal::SIGPIPE, super::signal::SI_KERNEL));
+                return Err(EPIPE);
             }
             q.data.extend(data.iter().copied());
         }
@@ -359,7 +375,7 @@ fn sys_read(frame: &SyscallFrame, fd: u64, buf: u64, len: u64) -> R {
     };
     if wait {
         drop(f);
-        sched::block_restart(frame, State::Sleep(crate::interrupts::ticks() + 1));
+        sched::block_restart(frame, State::Sleep(crate::interrupts::ticks() + 1), true, None);
     }
     read_into(&mut f.borrow_mut(), b, None)
 }
@@ -848,52 +864,6 @@ fn sys_yield(f: &SyscallFrame) -> R {
     Ok(0)
 }
 
-// ---- Sinais (ainda sem entrega de sinais) -------------------------------------------------
-
-fn sys_rt_sigaction(old: u64) -> R {
-    if old != 0 {
-        user_buf(current(), old, 32)?.fill(0);
-    }
-    Ok(0)
-}
-
-fn sys_rt_sigprocmask(old: u64, size: u64) -> R {
-    if old != 0 {
-        user_buf(current(), old, size.min(128))?.fill(0);
-    }
-    Ok(0)
-}
-
-/// tkill/tgkill para uma thread. Sem entrega de sinais ainda: os sinais "de tempo real"
-/// (>= 32, usados internamente pela glibc) são ignorados, os outros encerram o processo.
-fn sys_tkill(tid: u64, sig: u64) -> R {
-    let p = current();
-    if !p.threads.iter().any(|t| t.tid == tid && t.state != State::Dead) {
-        return Err(ESRCH);
-    }
-    if sig >= 32 {
-        return Ok(0);
-    }
-    sys_kill(p.pid, sig)
-}
-
-/// Sinal para o próprio processo (ex.: abort() manda SIGABRT): termina com o sinal.
-fn sys_kill(pid: u64, sig: u64) -> R {
-    let me = current().pid as i64;
-    if pid as i64 != me && pid as i64 != 0 && pid as i64 != -1 {
-        return Err(ESRCH);
-    }
-    match sig {
-        0 => Ok(0),
-        17 | 18 | 23 | 28 => Ok(0), // SIGCHLD, SIGCONT, SIGURG, SIGWINCH: ignorados por padrão
-        s if s < 65 => {
-            flush_all();
-            super::exit_process(Exit::Signal(s as i32))
-        }
-        _ => Err(EINVAL),
-    }
-}
-
 // ---- Tempo -------------------------------------------------------------------------------------
 
 /// Segundos desde 1970 a partir do relógio CMOS.
@@ -1148,6 +1118,7 @@ fn sys_pipe(fds: u64) -> R {
     let mk = |kind| Rc::new(RefCell::new(OpenFile { kind, path: String::from("pipe:"), offset: 0, flags: vfs::O_RDWR }));
     let r = alloc_fd(p, mk(Kind::PipeRead(pipe.clone())), 0)?;
     pipe.borrow_mut().writers += 1;
+    pipe.borrow_mut().readers += 1;
     let w = match alloc_fd(p, mk(Kind::PipeWrite(pipe)), 0) {
         Ok(w) => w,
         Err(e) => {
@@ -1210,6 +1181,7 @@ fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> R {
     p.threads.clear();
     p.threads.push(t);
     p.cur = 0;
+    super::signal::exec_reset(p);
     match super::elf::load(p, img.as_slice(), &full, &argv, &envp) {
         Ok((entry, sp)) => {
             unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(0) };

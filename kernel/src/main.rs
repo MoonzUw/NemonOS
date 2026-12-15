@@ -7,6 +7,7 @@ extern crate alloc;
 mod allocator;
 mod disk;
 mod doom;
+mod exceptions;
 mod font_data;
 mod fs;
 mod gdt;

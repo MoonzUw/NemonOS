@@ -16,6 +16,7 @@
 
 pub mod elf;
 pub mod sched;
+pub mod signal;
 pub mod syscalls;
 pub mod vfs;
 
@@ -80,6 +81,12 @@ pub struct Process {
     pub cur: usize,
     /// Tick em que a thread atual começou a fatia de tempo dela.
     pub slice_start: u64,
+    /// Handlers de sinal (índice = número do sinal).
+    pub sigactions: [signal::SigAction; signal::NSIG + 1],
+    /// Sinais enviados ao processo (qualquer thread atende).
+    pub sig_pending: Vec<signal::SigInfo>,
+    /// alarm/setitimer(ITIMER_REAL): (tick do disparo, intervalo em ticks).
+    pub itimer: Option<(u64, u64)>,
 }
 
 /// Como o processo terminou.
@@ -95,11 +102,7 @@ pub struct RunResult {
     pub exit: Exit,
 }
 
-pub const SIGINT: i32 = 2;
-pub const SIGILL: i32 = 4;
-pub const SIGTRAP: i32 = 5;
-pub const SIGFPE: i32 = 8;
-pub const SIGSEGV: i32 = 11;
+pub use signal::{SIGFPE, SIGILL, SIGINT, SIGSEGV};
 
 // O kernel é single-core e só roda um processo por vez; o processo atual fica num
 // `static mut` em vez de um Mutex de propósito: se um programa for morto no meio de uma
@@ -114,7 +117,9 @@ static mut NEXT_PID: u64 = 100;
 static mut OUTPUT: Vec<u8> = Vec::new();
 static OUTPUT_CUT: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static KILL_REQUEST: AtomicBool = AtomicBool::new(false);
+/// Quantas vezes o Ctrl+C foi apertado nesta execução (o 1º manda SIGINT, o 2º força).
+static CTRL_C: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static CTRL_C_SENT: AtomicBool = AtomicBool::new(false);
 
 /// Valor salvo da entrada 0 do PML4 (mapeamentos de identidade do bootloader).
 static mut SAVED_L4_0: u64 = 0;
@@ -123,15 +128,48 @@ pub fn is_running() -> bool {
     RUNNING.load(Ordering::Relaxed)
 }
 
-/// Ctrl+C no teclado: pede para matar o programa em execução.
+/// Ctrl+C no teclado (chamado pela interrupção do teclado).
 pub fn request_kill() {
     if is_running() {
-        KILL_REQUEST.store(true, Ordering::Relaxed);
+        let n = CTRL_C.load(Ordering::Relaxed);
+        CTRL_C.store(n.saturating_add(1), Ordering::Relaxed);
     }
 }
 
-pub fn kill_requested() -> bool {
-    KILL_REQUEST.load(Ordering::Relaxed)
+/// Trata o Ctrl+C num ponto seguro (timer em ring 3 ou espera do escalonador):
+/// o primeiro manda SIGINT (o programa pode tratar), o segundo encerra tudo na marra.
+#[allow(static_mut_refs)]
+pub fn poll_ctrl_c() {
+    let n = CTRL_C.load(Ordering::Relaxed);
+    if n == 0 || !is_running() {
+        return;
+    }
+    if n >= 2 {
+        write_output(b"^C\n");
+        abort_all(SIGINT);
+    }
+    if !CTRL_C_SENT.swap(true, Ordering::Relaxed) {
+        write_output(b"^C\n");
+        let info = signal::SigInfo::new(SIGINT, signal::SI_KERNEL);
+        signal::send_process(current(), info);
+        // Os pais (shell esperando o filho) também recebem, como num terminal de verdade.
+        unsafe {
+            for parent in PARENTS.iter_mut() {
+                signal::send_process(parent, info);
+            }
+        }
+    }
+}
+
+/// Processo pai (esperando um filho do fork) com esse pid.
+#[allow(static_mut_refs)]
+pub fn find_parent(pid: u64) -> Option<&'static mut Process> {
+    unsafe { PARENTS.iter_mut().find(|p| p.pid == pid).map(|b| &mut **b) }
+}
+
+#[allow(static_mut_refs)]
+pub fn is_zombie(pid: u64) -> bool {
+    unsafe { ZOMBIES.iter().any(|z| z.1 == pid) }
 }
 
 #[allow(static_mut_refs)]
@@ -195,12 +233,17 @@ fn enable_simd() {
             cr4.insert(Cr4Flags::OSXSAVE);
         }
         sched::set_has_xsave(has_xsave);
+
         Cr4::write(cr4);
         // x87/SSE sempre e, se existir, AVX (registradores YMM).
         core::arch::asm!("fninit");
         if has_xsave {
             let xcr0: u64 = 0b11 | if has_avx { 0b100 } else { 0 };
             core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32);
+            // CPUID 0xD.0 EBX: tamanho do XSAVE para o que acabou de ser ligado no XCR0.
+            #[allow(unused_unsafe)]
+            let d = unsafe { core::arch::x86_64::__cpuid_count(0xD, 0) };
+            sched::set_fpu_layout(d.ebx as u64, xcr0);
         }
         crate::serial_println!("[linux] SSE ligado, XSAVE={} AVX={}", has_xsave, has_avx);
     }
@@ -356,8 +399,10 @@ pub fn exit_process(e: Exit) -> ! {
             // FS e SSE/AVX da thread do pai que chamou o fork (o filho mexeu neles).
             sched::me(&mut parent).load_cpu();
             parent.slice_start = crate::interrupts::ticks();
+            signal::child_exited(&mut parent, child.pid, e);
             drop(child);
             CURRENT = Some(parent);
+            signal::prepare(&mut ctx);
             sched::resume(ctx)
         }
         exit_to_kernel_raw(encode(e))
@@ -405,7 +450,12 @@ pub fn fork(frame: &SyscallFrame, child_stack: u64) -> Result<u64, &'static str>
             threads: vec![sched::Thread::new(NEXT_PID)],
             cur: 0,
             slice_start: crate::interrupts::ticks(),
+            sigactions: signal::fork_actions(parent),
+            sig_pending: Vec::new(),
+            itimer: None,
         });
+        child.threads[0].sigmask = sched::me(parent).sigmask;
+        child.threads[0].altstack = sched::me(parent).altstack;
         if !parent.copy_pages_to(&mut child) {
             child.destroy();
             return Err("sem memória");
@@ -730,6 +780,9 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         threads: vec![sched::Thread::new(100)],
         cur: 0,
         slice_start: crate::interrupts::ticks(),
+        sigactions: [signal::SigAction::default(); signal::NSIG + 1],
+        sig_pending: Vec::new(),
+        itimer: None,
     });
     unsafe {
         CURRENT = Some(proc);
@@ -739,7 +792,8 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
     OUTPUT_CUT.store(false, Ordering::Relaxed);
     // Liga o espaço do usuário na entrada 0 do PML4.
     set_l4_0(l3 | PTE_P | PTE_W | PTE_U);
-    KILL_REQUEST.store(false, Ordering::Relaxed);
+    CTRL_C.store(0, Ordering::Relaxed);
+    CTRL_C_SENT.store(false, Ordering::Relaxed);
 
     let env = [
         String::from("PATH=/bin"),
@@ -782,7 +836,8 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
     }
     set_l4_0(unsafe { SAVED_L4_0 });
     unsafe { Msr::new(MSR_FS_BASE).write(0) };
-    KILL_REQUEST.store(false, Ordering::Relaxed);
+    CTRL_C.store(0, Ordering::Relaxed);
+    CTRL_C_SENT.store(false, Ordering::Relaxed);
 
     let (spawns, preempts, blocks) = sched::take_stats();
     crate::serial_println!(

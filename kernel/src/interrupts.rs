@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use pic8259::ChainedPics;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
@@ -206,16 +206,23 @@ pub fn init() {
     let mut ready = IDT_READY.lock();
     if !*ready {
         let mut idt = alloc::boxed::Box::new(InterruptDescriptorTable::new());
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.general_protection_fault.set_handler_fn(gpf_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
+        // Exceções: stubs que salvam todos os registradores (veja exceptions.rs), para
+        // os sinais SIGSEGV/SIGILL/SIGFPE poderem ir para o handler do programa.
         unsafe {
+            use crate::exceptions as e;
+            use x86_64::VirtAddr;
+            let a = |f: unsafe extern "C" fn()| VirtAddr::new(f as *const () as u64);
+            idt.divide_error.set_handler_addr(a(e::divide_error));
+            idt.breakpoint.set_handler_addr(a(e::breakpoint)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            idt.invalid_opcode.set_handler_addr(a(e::invalid_opcode));
+            idt.stack_segment_fault.set_handler_addr(a(e::stack_segment));
+            idt.general_protection_fault.set_handler_addr(a(e::general_protection));
+            idt.page_fault.set_handler_addr(a(e::page_fault));
+            idt.x87_floating_point.set_handler_addr(a(e::x87_fp));
+            idt.alignment_check.set_handler_addr(a(e::alignment_check));
+            idt.simd_floating_point.set_handler_addr(a(e::simd_fp));
             idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(crate::gdt::DOUBLE_FAULT_IST);
         }
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.x87_floating_point.set_handler_fn(x87_handler);
-        idt.simd_floating_point.set_handler_fn(simd_handler);
         // O timer tem um stub próprio que salva todos os registradores: é ele que troca
         // de thread nos programas Linux (veja linux/sched.rs).
         unsafe {
@@ -408,79 +415,6 @@ pub fn shutdown() -> ! {
         Port::<u16>::new(0xB004).write(0x2000); // QEMU antigo / Bochs
     }
     x86_64::instructions::interrupts::disable();
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-/// A exceção veio de um programa Linux rodando em ring 3?
-fn from_user(f: &InterruptStackFrame) -> bool {
-    f.code_segment.0 & 3 == 3
-}
-
-/// Exceção no programa do usuário: mata só o programa, não o sistema.
-fn user_fault(f: &InterruptStackFrame, sig: i32, what: &str) {
-    if from_user(f) {
-        crate::linux::fault_kill(sig, what, None, f.instruction_pointer.as_u64());
-    }
-}
-
-extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
-    user_fault(&stack_frame, crate::linux::SIGTRAP, "breakpoint (int3)");
-}
-
-extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
-    user_fault(&stack_frame, crate::linux::SIGFPE, "divisão por zero");
-    crate::serial_println!("[EXC] DIVIDE ERROR\n{:#?}", stack_frame);
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
-    user_fault(&stack_frame, crate::linux::SIGILL, "instrução inválida");
-    crate::serial_println!("[EXC] INVALID OPCODE\n{:#?}", stack_frame);
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-extern "x86-interrupt" fn x87_handler(stack_frame: InterruptStackFrame) {
-    user_fault(&stack_frame, crate::linux::SIGFPE, "erro de ponto flutuante (x87)");
-}
-
-extern "x86-interrupt" fn simd_handler(stack_frame: InterruptStackFrame) {
-    user_fault(&stack_frame, crate::linux::SIGFPE, "erro de ponto flutuante (SSE)");
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    user_fault(&stack_frame, crate::linux::SIGSEGV, "proteção geral (GPF)");
-    crate::serial_println!("[EXC] GENERAL PROTECTION FAULT err={:#x}\n{:#?}", error_code, stack_frame);
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
-    let cr2 = x86_64::registers::control::Cr2::read_raw();
-    // Programa Linux: página sob demanda (mmap/brk/pilha) ou acesso inválido.
-    let present = error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
-    if crate::linux::handle_page_fault(cr2, present) {
-        return;
-    }
-    if from_user(&stack_frame) || (crate::linux::is_running() && cr2 < crate::linux::USER_END) {
-        crate::linux::fault_kill(crate::linux::SIGSEGV, "falha de segmentação", Some(cr2), stack_frame.instruction_pointer.as_u64());
-    }
-    crate::serial_println!("[EXC] PAGE FAULT err={:?} cr2={:#x} rip={:#x}", error_code, cr2, stack_frame.instruction_pointer.as_u64());
-    // Valores da pilha: ajudam a achar quem chamou (endereços de retorno).
-    let sp = stack_frame.stack_pointer.as_u64() as *const u64;
-    for i in 0..48 {
-        let v = unsafe { core::ptr::read_volatile(sp.add(i)) };
-        crate::serial_println!("  [rsp+{:#x}] = {:#x}", i * 8, v);
-    }
     loop {
         x86_64::instructions::hlt();
     }

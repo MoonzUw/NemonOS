@@ -310,6 +310,8 @@ pub struct PipeBuf {
     pub data: alloc::collections::VecDeque<u8>,
     /// Pontas de escrita ainda abertas (com zero, ler um pipe vazio é fim de arquivo).
     pub writers: usize,
+    /// Pontas de leitura ainda abertas (com zero, escrever dá SIGPIPE / EPIPE).
+    pub readers: usize,
 }
 
 pub type Pipe = alloc::rc::Rc<core::cell::RefCell<PipeBuf>>;
@@ -334,9 +336,16 @@ pub const O_DIRECTORY: u32 = 0o200000;
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        if let Kind::PipeWrite(p) = &self.kind {
-            let mut b = p.borrow_mut();
-            b.writers = b.writers.saturating_sub(1);
+        match &self.kind {
+            Kind::PipeWrite(p) => {
+                let mut b = p.borrow_mut();
+                b.writers = b.writers.saturating_sub(1);
+            }
+            Kind::PipeRead(p) => {
+                let mut b = p.borrow_mut();
+                b.readers = b.readers.saturating_sub(1);
+            }
+            _ => {}
         }
     }
 }
