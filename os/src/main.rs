@@ -40,6 +40,10 @@ fn main() {
             "accel=kvm:tcg",
             "-serial",
             "stdio",
+            // placa de rede e1000 com a rede "user" do QEMU (DHCP, DNS e saída para a
+            // internet pelo computador; sem precisar de root)
+            "-nic",
+            "user,model=e1000",
             "-drive",
             &format!("format=raw,file={bios_img},if=ide,index=0,media=disk"),
             "-drive",

@@ -116,9 +116,9 @@ pub fn sys_listen(fd: u64, backlog: u64) -> R {
 
 pub fn sys_connect(fd: u64, a: u64, len: u64) -> R {
     let p = current();
-    let (s, _) = sock(p, fd)?;
+    let (s, nonblock) = sock(p, fd)?;
     let addr = read_addr(p, a, len)?;
-    net::connect(&s, addr)?;
+    net::connect(&s, addr, nonblock)?;
     Ok(0)
 }
 
@@ -306,7 +306,7 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> R 
     let out: Vec<u8> = if level == 1 {
         match name {
             3 => int(ty as i32),                 // SO_TYPE
-            4 => int(0),                         // SO_ERROR
+            4 => int(s.borrow().error()),        // SO_ERROR
             7 | 8 => int(212992),                // SO_SNDBUF / SO_RCVBUF
             30 => int(listening as i32),         // SO_ACCEPTCONN
             39 => int(dom as i32),               // SO_DOMAIN
@@ -366,4 +366,82 @@ pub fn sys_recvmmsg(fd: u64, vec: u64, n: u64, flags: u64) -> R {
         }
     }
     Ok(got)
+}
+
+/// ioctls de interface de rede (o `ifconfig` e o `ip` usam): lista de interfaces,
+/// endereço, máscara, flags, MAC, MTU e índice de `lo` e `eth0`.
+pub fn ifreq_ioctl(req: u64, arg: u64) -> R {
+    let p = current();
+    let info = crate::net::info();
+    let sockaddr = |ip: [u8; 4]| {
+        let mut v = [0u8; 16];
+        v[0..2].copy_from_slice(&net::AF_INET.to_le_bytes());
+        v[4..8].copy_from_slice(&ip);
+        v
+    };
+    if req == 0x8912 {
+        // SIOCGIFCONF: struct ifconf { int len; char *buf }, cada ifreq tem 40 bytes
+        let len = u32::from_le_bytes(ubuf(p, arg, 4)?.try_into().unwrap()) as usize;
+        let buf = get_u64(p, arg + 8)?;
+        let mut list: Vec<(&str, [u8; 4])> = alloc::vec![("lo", [127, 0, 0, 1])];
+        if let Some((ip, _)) = info.as_ref().and_then(|i| i.ip) {
+            list.push(("eth0", ip));
+        }
+        let mut used = 0;
+        for (name, ip) in list {
+            if used + 40 > len {
+                break;
+            }
+            let e = ubuf(p, buf + used as u64, 40)?;
+            e.fill(0);
+            e[..name.len()].copy_from_slice(name.as_bytes());
+            e[16..32].copy_from_slice(&sockaddr(ip));
+            used += 40;
+        }
+        ubuf(p, arg, 4)?.copy_from_slice(&(used as u32).to_le_bytes());
+        return Ok(0);
+    }
+    let r = ubuf(p, arg, 40)?;
+    let end = r[..16].iter().position(|&b| b == 0).unwrap_or(16);
+    let name = String::from_utf8_lossy(&r[..end]).into_owned();
+    let (ip, plen, mac, up, index, mtu, lo) = match name.as_str() {
+        "lo" => ([127, 0, 0, 1], 8u8, [0u8; 6], true, 1, 65536, true),
+        "eth0" => match &info {
+            Some(i) => {
+                let (ip, pl) = i.ip.unwrap_or(([0; 4], 0));
+                (ip, pl, i.mac, i.link, 2, 1500, false)
+            }
+            None => return Err(19), // ENODEV
+        },
+        _ => return Err(19),
+    };
+    let mask: u32 = if plen == 0 { 0 } else { u32::MAX << (32 - plen as u32) };
+    let out = &mut r[16..40];
+    out.fill(0);
+    match req {
+        0x8913 => {
+            // SIOCGIFFLAGS: UP | RUNNING (+ LOOPBACK ou BROADCAST|MULTICAST)
+            let mut fl: u16 = if up { 0x1 | 0x40 } else { 0 };
+            fl |= if lo { 0x8 } else { 0x2 | 0x1000 };
+            out[0..2].copy_from_slice(&fl.to_le_bytes());
+        }
+        0x8915 => out[..16].copy_from_slice(&sockaddr(ip)), // SIOCGIFADDR
+        0x891b => out[..16].copy_from_slice(&sockaddr(mask.to_be_bytes())), // SIOCGIFNETMASK
+        0x8919 => {
+            // SIOCGIFBRDADDR
+            let b = (u32::from_be_bytes(ip) | !mask).to_be_bytes();
+            out[..16].copy_from_slice(&sockaddr(if lo { [0; 4] } else { b }));
+        }
+        0x8927 => {
+            // SIOCGIFHWADDR
+            out[0..2].copy_from_slice(&(if lo { 772u16 } else { 1u16 }).to_le_bytes());
+            out[2..8].copy_from_slice(&mac);
+        }
+        0x8921 => out[0..4].copy_from_slice(&(mtu as u32).to_le_bytes()), // SIOCGIFMTU
+        0x8933 => out[0..4].copy_from_slice(&(index as u32).to_le_bytes()), // SIOCGIFINDEX
+        0x8917 | 0x8925 => out[..16].copy_from_slice(&sockaddr([0; 4])), // DSTADDR / MAP
+        0x8942 => out[0..4].copy_from_slice(&1000u32.to_le_bytes()),       // SIOCGIFTXQLEN
+        _ => return Err(net::EOPNOTSUPP),
+    }
+    Ok(0)
 }

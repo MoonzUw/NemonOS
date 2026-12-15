@@ -283,13 +283,39 @@ int main(void) {
     int r = connect(x, (struct sockaddr *)&fe, sizeof fe);
     int e1 = errno;
     close(x);
-    x = socket(AF_INET, SOCK_STREAM, 0);
-    inet_pton(AF_INET, "8.8.8.8", &fe.sin_addr);
-    int r2 = connect(x, (struct sockaddr *)&fe, sizeof fe);
-    int e2 = errno;
-    close(x);
     CONFERE(r == -1 && e1 == ECONNREFUSED, "connect sem servidor: ECONNREFUSED");
-    CONFERE(r2 == -1 && e2 == ENETUNREACH, "fora do loopback: ENETUNREACH (sem placa ainda)");
+
+    /* 9b. rede de verdade: sem placa, ENETUNREACH; com placa, connect não bloqueante
+       para o gateway numa porta fechada (resposta: ECONNREFUSED pelo SO_ERROR) */
+    unsigned gw = 0;
+    FILE *rt = fopen("/proc/net/route", "r");
+    if (rt) {
+        char l[256], ifn[16];
+        unsigned dst, g;
+        while (fgets(l, sizeof l, rt))
+            if (sscanf(l, "%15s %x %x", ifn, &dst, &g) == 3 && dst == 0 && g != 0) gw = g;
+        fclose(rt);
+    }
+    x = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in ge = {0};
+    ge.sin_family = AF_INET;
+    ge.sin_port = htons(9);
+    if (gw) ge.sin_addr.s_addr = gw; /* já está na ordem da rede */
+    else inet_pton(AF_INET, "8.8.8.8", &ge.sin_addr);
+    int r2 = connect(x, (struct sockaddr *)&ge, sizeof ge);
+    int e2 = errno;
+    if (!gw) {
+        CONFERE(r2 == -1 && e2 == ENETUNREACH, "sem rede: ENETUNREACH");
+    } else {
+        struct pollfd gp = {x, POLLOUT, 0};
+        int pr3 = poll(&gp, 1, 3000);
+        int soerr = 0;
+        socklen_t sl = sizeof soerr;
+        getsockopt(x, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+        if (pr3 == 0) printf("%-40s %s\n", "rede: gateway não respondeu (pulado)", "--");
+        else CONFERE(r2 == -1 && e2 == EINPROGRESS && soerr == ECONNREFUSED, "rede: connect não bloqueante (EINPROGRESS + SO_ERROR)");
+    }
+    close(x);
 
     /* 10. escrever com o outro lado fechado: EPIPE */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sp);

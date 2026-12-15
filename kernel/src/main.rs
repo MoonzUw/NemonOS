@@ -107,7 +107,7 @@ impl App {
             App::Terminal => (720, 440),
             App::Files => (680, 420),
             App::Notes => (600, 420),
-            App::About => (460, 460),
+            App::About => (460, 490),
             App::Setup => (540, 380),
             // 640x480 de jogo (4:3) + borda e barra de título
             App::Doom => (642, TITLE_H + 481),
@@ -886,6 +886,13 @@ impl Os {
         let rows = [
             ("Kernel", String::from("Rust no_std, x86_64")),
             ("Linux", format!("ABI x86_64, {} programa(s) em /bin", linux::programs().len())),
+            ("Rede", match net::info() {
+                Some(i) => match i.ip {
+                    Some((a, p)) => format!("e1000, {}.{}.{}.{}/{}", a[0], a[1], a[2], a[3], p),
+                    None => String::from("e1000, esperando DHCP"),
+                },
+                None => String::from("sem placa (só loopback)"),
+            }),
             ("Tela", format!("{} x {}", self.w, self.h)),
             ("Memória", format!("{} KB de {} MB em uso", allocator::used() / 1024, allocator::HEAP_SIZE / (1024 * 1024))),
             ("Ligado há", format!("{:02}:{:02}:{:02}", up / 3600, (up / 60) % 60, up % 60)),
@@ -1805,6 +1812,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut cv = Canvas::new(info.width, info.height);
 
     interrupts::init();
+    net::init();
     linux::init();
     linux::scan_busybox();
     // Se houver um NMONFS1 no disco, carrega os arquivos salvos.
@@ -1825,6 +1833,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut last_sec_tick = interrupts::ticks();
 
     loop {
+        // Rede: pacotes que chegaram, DHCP, temporizadores do TCP.
+        net::poll();
         let mut redraw = false;
         let mut cursor_moved = false;
         let mut got_event = false;

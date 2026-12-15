@@ -144,7 +144,20 @@ fn etc_file(name: &str) -> Option<String> {
         "issue" => format!("NemonOS {}\n", crate::VERSION),
         "hosts" => String::from("127.0.0.1\tlocalhost nemonos\n::1\tlocalhost ip6-localhost\n"),
         "nsswitch.conf" => String::from("passwd: files\ngroup: files\nhosts: files dns\nservices: files\nprotocols: files\n"),
-        "resolv.conf" => String::from("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"),
+        "resolv.conf" => {
+            // DNS que o DHCP informou (no QEMU: 10.0.2.3)
+            let mut t = String::new();
+            if let Some(i) = crate::net::info() {
+                for d in &i.dns {
+                    t.push_str(&format!("nameserver {}.{}.{}.{}\n", d[0], d[1], d[2], d[3]));
+                }
+            }
+            if t.is_empty() {
+                t.push_str("nameserver 127.0.0.1\n");
+            }
+            t.push_str("options timeout:2 attempts:2\n");
+            t
+        }
         "services" => String::from("echo 7/tcp\nftp 21/tcp\nssh 22/tcp\ntelnet 23/tcp\nsmtp 25/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp www\nhttps 443/tcp\n"),
         "protocols" => String::from("ip 0 IP\nicmp 1 ICMP\ntcp 6 TCP\nudp 17 UDP\n"),
         _ => return None,
@@ -171,6 +184,29 @@ fn proc_file(name: &str) -> Option<String> {
         "version" => format!("Linux version 6.1.0-nemonos (NemonOS {}, kernel em Rust)\n", crate::VERSION),
         "loadavg" => String::from("0.00 0.00 0.00 1/1 1\n"),
         "mounts" => String::from("nemonfs / nemonfs rw 0 0\n"),
+        "net/dev" => {
+            let mut t = String::from("Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+            t.push_str("    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n");
+            if let Some(i) = crate::net::info() {
+                t.push_str(&format!("  eth0:       0 {:7}    0    0    0     0          0         0        0 {:7}    0    0    0     0       0          0\n", i.rx, i.tx));
+            }
+            t
+        }
+        "net/route" => {
+            let mut t = String::from("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+            if let Some(i) = crate::net::info() {
+                if let Some((ip, plen)) = i.ip {
+                    let mask: u32 = if plen == 0 { 0 } else { u32::MAX << (32 - plen as u32) };
+                    let net = u32::from_be_bytes(ip) & mask;
+                    let le = |v: u32| v.swap_bytes();
+                    if let Some(g) = i.gateway {
+                        t.push_str(&format!("eth0\t00000000\t{:08X}\t0003\t0\t0\t0\t00000000\t0\t0\t0\n", le(u32::from_be_bytes(g))));
+                    }
+                    t.push_str(&format!("eth0\t{:08X}\t00000000\t0001\t0\t0\t0\t{:08X}\t0\t0\t0\n", le(net), le(mask)));
+                }
+            }
+            t
+        }
         "cpuinfo" => {
             let mut brand = [0u8; 48];
             for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
@@ -188,7 +224,7 @@ fn proc_file(name: &str) -> Option<String> {
     })
 }
 
-const PROC_FILES: [&str; 6] = ["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version"];
+const PROC_FILES: [&str; 7] = ["cpuinfo", "loadavg", "meminfo", "mounts", "net", "uptime", "version"];
 
 /// Nome de um arquivo do /home (ou /tmp), se o caminho for de lá.
 fn home_name(path: &str) -> Option<&str> {
@@ -210,7 +246,7 @@ pub fn lookup_follow(path: &str) -> Option<(String, Node)> {
 
 pub fn lookup(path: &str) -> Option<Node> {
     match path {
-        "/" | "/bin" | "/dev" | "/etc" | "/home" | "/tmp" | "/proc" | "/proc/self" => return Some(Node::Dir(String::from(path))),
+        "/" | "/bin" | "/dev" | "/etc" | "/home" | "/tmp" | "/proc" | "/proc/self" | "/proc/net" => return Some(Node::Dir(String::from(path))),
         "/dev/null" => return Some(Node::Dev(Dev::Null)),
         "/dev/zero" => return Some(Node::Dev(Dev::Zero)),
         "/dev/tty" | "/dev/console" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin" => return Some(Node::Dev(Dev::Tty)),
@@ -266,10 +302,12 @@ pub fn list_dir(path: &str) -> Vec<(String, u8)> {
         "/home" | "/tmp" => crate::fs::list().into_iter().map(|(n, _)| (n, DT_REG)).collect(),
         "/proc" => {
             let mut v = vec![s("self", DT_DIR)];
-            v.extend(PROC_FILES.iter().map(|n| s(n, DT_REG)));
+            v.extend(PROC_FILES.iter().filter(|n| **n != "net").map(|n| s(n, DT_REG)));
+            v.push(s("net", DT_DIR));
             v
         }
         "/proc/self" => vec![s("exe", DT_LNK)],
+        "/proc/net" => vec![s("dev", DT_REG), s("route", DT_REG)],
         _ => lib_children(path),
     }
 }

@@ -138,7 +138,13 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
             flush_all();
             super::exit_process(Exit::Code(a[0] as i32))
         }
-        61 => sys_wait4(a[0] as i32 as i64, a[1], a[2]),
+        61 => {
+            // rusage (4º argumento): sem contabilidade de CPU por processo ainda, zeros
+            if a[3] != 0 {
+                let _ = user_buf(current(), a[3], 144).map(|b| b.fill(0));
+            }
+            sys_wait4(a[0] as i32 as i64, a[1], a[2])
+        }
         62 => super::signal::sys_kill(a[0], a[1]),
         200 => super::signal::sys_tkill(a[0], a[1]),
         234 => super::signal::sys_tkill(a[1], a[2]),
@@ -823,6 +829,7 @@ fn sys_ioctl(fd: u64, req: u64, arg: u64) -> R {
             user_buf(p, arg, 4)?.copy_from_slice(&(n as u32).to_le_bytes());
             return Ok(0);
         }
+        0x8912..=0x8935 if matches!(f.borrow().kind, Kind::Socket(_)) => return super::netcalls::ifreq_ioctl(req, arg),
         _ => {}
     }
     if !f.borrow().is_tty() {
