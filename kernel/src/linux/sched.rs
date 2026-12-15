@@ -12,7 +12,7 @@
 //!   as threads esperam umas pelas outras sem prazo, é um deadlock: o processo é morto.
 
 use super::signal::{self, AltStack, SigInfo};
-use super::{Exit, Process, SyscallFrame, current};
+use super::{Process, SyscallFrame, current};
 use alloc::vec::Vec;
 use alloc::boxed::Box;
 use core::arch::{asm, naked_asm};
@@ -167,6 +167,10 @@ pub enum State {
     Futex { addr: u64, deadline: Option<u64> },
     /// pause / sigsuspend: só um sinal acorda.
     Pause,
+    /// wait4 esperando um filho terminar (a syscall roda de novo ao acordar).
+    WaitChild,
+    /// vfork: o pai espera o filho fazer execve ou terminar.
+    Vfork(u64),
     Dead,
 }
 
@@ -264,15 +268,59 @@ fn wake_timers(p: &mut Process, now: u64) {
     }
 }
 
-/// Próxima thread pronta depois da atual (round robin). A atual é a última opção.
-fn pick_next(p: &Process) -> Option<usize> {
-    let n = p.threads.len();
-    (1..=n).map(|k| (p.cur + k) % n).find(|&i| p.threads[i].state == State::Ready)
+/// Próxima thread pronta em qualquer processo, em round robin a partir da atual
+/// (a atual é a última opção). Devolve (índice do processo, índice da thread).
+fn pick_next() -> Option<(usize, usize)> {
+    let ps = super::procs();
+    let n = ps.len();
+    if n == 0 {
+        return None;
+    }
+    let cp = super::cur_index().min(n - 1);
+    let ct = ps[cp].cur;
+    for k in 0..=n {
+        let pi = (cp + k) % n;
+        let p = &ps[pi];
+        let tn = p.threads.len();
+        let (lo, hi) = if k == 0 {
+            (ct + 1, tn)
+        } else if k == n {
+            (0, (ct + 1).min(tn))
+        } else {
+            (0, tn)
+        };
+        for ti in lo..hi {
+            if p.threads[ti].state == State::Ready {
+                return Some((pi, ti));
+            }
+        }
+    }
+    None
 }
 
-/// Existe outra thread que ainda pode rodar (pronta, dormindo ou esperando futex)?
-pub fn others_alive(p: &Process) -> bool {
-    p.threads.iter().enumerate().any(|(i, t)| i != p.cur && t.state != State::Dead)
+/// Existe outra thread viva (em qualquer processo) além da atual?
+pub fn others_alive(_p: &Process) -> bool {
+    let cur = super::cur_index();
+    super::procs().iter().enumerate().any(|(pi, p)| p.threads.iter().enumerate().any(|(ti, t)| t.state != State::Dead && !(pi == cur && ti == p.cur)))
+}
+
+/// Acorda o pai que espera no wait4 (ou no vfork deste filho).
+pub fn wake_waiters(parent: &mut Process, child: u64) {
+    for t in parent.threads.iter_mut() {
+        match t.state {
+            State::WaitChild => t.state = State::Ready,
+            State::Vfork(c) if c == child => t.state = State::Ready,
+            _ => {}
+        }
+    }
+}
+
+/// Despertadores, alarm e sinais pendentes de todos os processos.
+fn tick_all(now: u64) {
+    for p in super::procs().iter_mut().filter(|p| p.zombie.is_none()) {
+        wake_timers(p, now);
+        signal::check_itimer(p);
+    }
 }
 
 // ---- Troca de contexto ------------------------------------------------------------
@@ -338,13 +386,36 @@ pub fn resume(mut ctx: TrapFrame) -> ! {
     }
 }
 
-fn switch_to(p: &mut Process, i: usize) -> ! {
+fn switch_to(pi: usize, i: usize) -> ! {
+    super::switch_process(pi);
+    let p = current();
     p.cur = i;
     p.slice_start = ticks();
     let t = &mut p.threads[i];
     t.state = State::Running;
     t.load_cpu();
     let mut ctx = t.ctx;
+    // Uma espera "reinício" (wait4, poll, read...) primeiro roda a syscall de novo: se
+    // ela completar (ex.: o filho do wait4 terminou junto com o SIGCHLD), o sinal é
+    // entregue na saída dela; se ainda tiver que esperar, o sinal a interrompe (EINTR).
+    if !t.restart_wait {
+        signal::prepare(&mut ctx);
+    }
+    resume(ctx)
+}
+
+/// A syscall teria que esperar, mas há um sinal para esta thread: em vez de dormir,
+/// o sinal interrompe a espera (o handler roda; a syscall devolve EINTR, ou é refeita
+/// depois do handler se tiver SA_RESTART e puder ser reiniciada).
+pub fn interrupt_restart(f: &SyscallFrame, restartable: bool) -> ! {
+    let p = current();
+    let rsp = super::user_rsp();
+    let t = me(p);
+    let mut ctx = TrapFrame::from_syscall(f, rsp);
+    ctx.rip -= 2;
+    ctx.rax = f.rax;
+    t.restart_wait = true;
+    t.restartable = restartable;
     signal::prepare(&mut ctx);
     resume(ctx)
 }
@@ -353,26 +424,25 @@ fn switch_to(p: &mut Process, i: usize) -> ! {
 /// interrupções ligadas até um sleep ou prazo de futex vencer.
 pub fn schedule() -> ! {
     loop {
-        let p = current();
-        // Threads mortas saem da lista (a atual pode ser uma delas).
-        let cur_tid = p.threads.get(p.cur).map(|t| t.tid);
-        p.threads.retain(|t| t.state != State::Dead);
-        p.cur = cur_tid.and_then(|tid| p.threads.iter().position(|t| t.tid == tid)).unwrap_or(0);
-        if p.threads.is_empty() {
-            super::exit_process(Exit::Code(0));
+        // Threads mortas saem das listas (a atual pode ser uma delas).
+        for p in super::procs().iter_mut() {
+            let cur_tid = p.threads.get(p.cur).map(|t| t.tid);
+            p.threads.retain(|t| t.state != State::Dead);
+            p.cur = cur_tid.and_then(|tid| p.threads.iter().position(|t| t.tid == tid)).unwrap_or(0);
         }
-
-        wake_timers(p, ticks());
-        signal::check_itimer(p);
-        if let Some(i) = pick_next(p) {
-            switch_to(p, i);
+        super::drop_orphan_zombies();
+        tick_all(ticks());
+        crate::net::poll();
+        if let Some((pi, ti)) = pick_next() {
+            switch_to(pi, ti);
         }
         // Pause espera um sinal (do alarm, do Ctrl+C...): não é deadlock.
-        let can_wake = p.itimer.is_some()
-            || p.threads.iter().any(|t| matches!(t.state, State::Sleep(_) | State::Futex { deadline: Some(_), .. } | State::Pause));
+        let ps = super::procs();
+        let can_wake = ps.iter().any(|p| p.itimer.is_some())
+            || ps.iter().any(|p| p.threads.iter().any(|t| matches!(t.state, State::Sleep(_) | State::Futex { deadline: Some(_), .. } | State::Pause)));
         if !can_wake {
-            super::write_output(b"[deadlock: todas as threads esperam umas pelas outras]\n");
-            super::exit_process(Exit::Signal(SIGKILL));
+            super::write_output(b"[deadlock: todos os processos esperam uns pelos outros]\n");
+            super::abort_all(SIGKILL);
         }
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
@@ -431,13 +501,14 @@ pub fn on_timer_user(frame: &mut TrapFrame) {
     if !super::is_running() {
         return;
     }
-    let p = current();
     let now = ticks();
-    wake_timers(p, now);
-    signal::check_itimer(p);
-    preempt(p, frame, now);
-    // Sinal para a thread que está (ou acabou de entrar) na CPU.
-    if signal::has_deliverable(p) {
+    tick_all(now);
+    crate::net::poll();
+    preempt(frame, now);
+    // Sinal para a thread que está (ou acabou de entrar) na CPU. Se ela acabou de
+    // entrar parada numa espera "reinício", a syscall roda antes (veja switch_to).
+    let p = current();
+    if !me(p).restart_wait && signal::has_deliverable(p) {
         let mut ctx = *frame;
         signal::prepare(&mut ctx);
         ctx.sanitize();
@@ -445,13 +516,14 @@ pub fn on_timer_user(frame: &mut TrapFrame) {
     }
 }
 
-fn preempt(p: &mut Process, frame: &mut TrapFrame, now: u64) {
+fn preempt(frame: &mut TrapFrame, now: u64) {
+    let p = current();
     if now.wrapping_sub(p.slice_start) < SLICE {
         return;
     }
     p.slice_start = now;
-    let Some(next) = pick_next(p) else { return };
-    if next == p.cur {
+    let Some((pi, ti)) = pick_next() else { return };
+    if pi == super::cur_index() && ti == p.cur {
         return;
     }
     PREEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -459,8 +531,12 @@ fn preempt(p: &mut Process, frame: &mut TrapFrame, now: u64) {
     t.ctx = *frame;
     t.save_cpu();
     t.state = State::Ready;
-    p.cur = next;
-    let n = &mut p.threads[next];
+    // Outra thread, talvez de outro processo (troca o espaço de endereços).
+    super::switch_process(pi);
+    let p = current();
+    p.cur = ti;
+    p.slice_start = now;
+    let n = &mut p.threads[ti];
     n.state = State::Running;
     n.load_cpu();
     let mut ctx = n.ctx;

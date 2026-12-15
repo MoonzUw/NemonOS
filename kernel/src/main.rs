@@ -15,6 +15,7 @@ mod gfx;
 mod interrupts;
 mod linux;
 mod memory;
+mod net;
 mod rtc;
 mod serial;
 
@@ -141,7 +142,7 @@ struct LogEntry {
 
 const MAX_LOGS: usize = 300;
 const MAX_HISTORY: usize = 32;
-const MAX_LINE: usize = 120;
+const MAX_LINE: usize = 512;
 const MAX_NOTE: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

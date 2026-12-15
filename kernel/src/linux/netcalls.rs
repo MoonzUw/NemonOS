@@ -329,3 +329,41 @@ pub fn sys_getsockopt(fd: u64, level: u64, name: u64, val: u64, lenp: u64) -> R 
     }
     Ok(0)
 }
+
+/// sendmmsg: várias mensagens de uma vez (o resolvedor de nomes da glibc manda as
+/// perguntas A e AAAA juntas). struct mmsghdr = msghdr (56 bytes) + msg_len + folga.
+pub fn sys_sendmmsg(fd: u64, vec: u64, n: u64, flags: u64) -> R {
+    let mut sent = 0;
+    for i in 0..n.min(1024) {
+        let m = vec + i * 64;
+        match sys_sendmsg(fd, m, flags) {
+            Ok(len) => {
+                let p = current();
+                ubuf(p, m + 56, 4)?.copy_from_slice(&(len as u32).to_le_bytes());
+                sent += 1;
+            }
+            Err(e) if sent == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(sent)
+}
+
+/// recvmmsg: recebe até `n` mensagens; espera só pela primeira.
+pub fn sys_recvmmsg(fd: u64, vec: u64, n: u64, flags: u64) -> R {
+    let mut got = 0;
+    for i in 0..n.min(1024) {
+        let m = vec + i * 64;
+        let fl = if got > 0 { flags | MSG_DONTWAIT } else { flags };
+        match sys_recvmsg(fd, m, fl) {
+            Ok(len) => {
+                let p = current();
+                ubuf(p, m + 56, 4)?.copy_from_slice(&(len as u32).to_le_bytes());
+                got += 1;
+            }
+            Err(e) if got == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(got)
+}

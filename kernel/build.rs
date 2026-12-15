@@ -111,6 +111,20 @@ fn build_userland() {
         println!("cargo:warning=userland: não consegui compilar rede.c");
     }
 
+    // Teste de processos rodando ao mesmo tempo, dinâmico.
+    let processos = out.join("processos");
+    let ok = Command::new(&cc)
+        .args(["-O1", "-o"])
+        .arg(&processos)
+        .arg(dir.join("processos.c"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        files.push((String::from("processos"), processos));
+    } else {
+        println!("cargo:warning=userland: não consegui compilar processos.c");
+    }
+
     // Mesmo programa, mas dinâmico (usa ld.so + libc.so + libm.so do computador).
     let teste_dyn = out.join("teste-dyn");
     let ok = Command::new(&cc)

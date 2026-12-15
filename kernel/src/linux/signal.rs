@@ -149,7 +149,7 @@ pub fn send_thread(p: &mut Process, idx: usize, info: SigInfo) {
 }
 
 fn is_waiting(s: State) -> bool {
-    matches!(s, State::Sleep(_) | State::Futex { .. } | State::Pause)
+    matches!(s, State::Sleep(_) | State::Futex { .. } | State::Pause | State::WaitChild)
 }
 
 /// Tira a thread da espera por causa de um sinal: a syscall vai devolver -EINTR (ou,
@@ -562,15 +562,24 @@ pub fn sys_kill(pid: u64, sig: u64) -> R {
     let me_pid = p.pid as i64;
     let mut info = SigInfo::new(sig as i32, SI_USER);
     info.pid = me_pid as i32;
-    if pid == me_pid || pid == 0 || pid == -1 {
+    if pid == me_pid {
         if sig != 0 {
             send_process(p, info);
         }
         return Ok(0);
     }
-    if let Some(parent) = super::find_parent(pid as u64) {
+    if pid < -1 || pid == 0 || pid == -1 {
+        // grupo / todos: todos os processos desta execução
         if sig != 0 {
-            send_process(parent, info);
+            for q in super::procs().iter_mut().filter(|q| q.zombie.is_none()) {
+                send_process(q, info);
+            }
+        }
+        return Ok(0);
+    }
+    if let Some(q) = super::find_proc(pid as u64) {
+        if sig != 0 {
+            send_process(q, info);
         }
         return Ok(0);
     }

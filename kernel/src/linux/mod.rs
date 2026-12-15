@@ -77,8 +77,8 @@ pub struct Process {
     pub exe: String,
     pub pid: u64,
     pub ppid: u64,
-    /// Onde retomar este processo quando o filho dele terminar (fork).
-    resume: Option<(SyscallFrame, u64, u64)>,
+    /// Já terminou (zumbi): memória devolvida, esperando o pai recolher com wait4.
+    pub zombie: Option<Exit>,
     /// Threads do processo; `cur` é a que está na CPU.
     pub threads: Vec<sched::Thread>,
     pub cur: usize,
@@ -107,14 +107,16 @@ pub struct RunResult {
 
 pub use signal::{SIGFPE, SIGILL, SIGINT, SIGSEGV};
 
-// O kernel é single-core e só roda um processo por vez; o processo atual fica num
-// `static mut` em vez de um Mutex de propósito: se um programa for morto no meio de uma
-// syscall (ou de uma falha de página), um lock preso travaria o próximo programa.
-static mut CURRENT: Option<Box<Process>> = None;
-/// Pais esperando o filho atual terminar (o último é o pai do processo atual).
-static mut PARENTS: Vec<Box<Process>> = Vec::new();
-/// Filhos que já terminaram e ainda não foram recolhidos pelo wait4: (ppid, pid, status).
-static mut ZOMBIES: Vec<(u64, u64, Exit)> = Vec::new();
+// O kernel é single-core; a tabela de processos fica num `static mut` em vez de um Mutex
+// de propósito: se um programa for morto no meio de uma syscall (ou de uma falha de
+// página), um lock preso travaria todo o resto.
+/// Todos os processos desta execução (vivos e zumbis). O escalonador roda as threads
+/// de todos eles, trocando o espaço de endereços quando muda de processo.
+static mut PROCS: Vec<Box<Process>> = Vec::new();
+/// Índice em PROCS do processo que está na CPU.
+static mut CUR: usize = 0;
+/// pid do processo que o Terminal iniciou: quando ele termina, a execução acaba.
+pub const ROOT_PID: u64 = 100;
 static mut NEXT_PID: u64 = 100;
 /// Saída (stdout/stderr) de todos os processos desta execução.
 static mut OUTPUT: Vec<u8> = Vec::new();
@@ -153,31 +155,64 @@ pub fn poll_ctrl_c() {
     }
     if !CTRL_C_SENT.swap(true, Ordering::Relaxed) {
         write_output(b"^C\n");
+        // Todos os processos desta execução recebem, como o grupo de um terminal de verdade.
         let info = signal::SigInfo::new(SIGINT, signal::SI_KERNEL);
-        signal::send_process(current(), info);
-        // Os pais (shell esperando o filho) também recebem, como num terminal de verdade.
-        unsafe {
-            for parent in PARENTS.iter_mut() {
-                signal::send_process(parent, info);
-            }
+        for p in procs().iter_mut().filter(|p| p.zombie.is_none()) {
+            signal::send_process(p, info);
         }
     }
 }
 
-/// Processo pai (esperando um filho do fork) com esse pid.
 #[allow(static_mut_refs)]
-pub fn find_parent(pid: u64) -> Option<&'static mut Process> {
-    unsafe { PARENTS.iter_mut().find(|p| p.pid == pid).map(|b| &mut **b) }
+pub fn procs() -> &'static mut Vec<Box<Process>> {
+    unsafe { &mut PROCS }
 }
 
-#[allow(static_mut_refs)]
+pub fn cur_index() -> usize {
+    unsafe { CUR }
+}
+
+/// Processo vivo com esse pid.
+pub fn find_proc(pid: u64) -> Option<&'static mut Process> {
+    procs().iter_mut().find(|p| p.pid == pid && p.zombie.is_none()).map(|b| &mut **b)
+}
+
 pub fn is_zombie(pid: u64) -> bool {
-    unsafe { ZOMBIES.iter().any(|z| z.1 == pid) }
+    procs().iter().any(|p| p.pid == pid && p.zombie.is_some())
+}
+
+/// Passa a CPU (e o espaço de endereços) para o processo de índice `i`.
+pub fn switch_process(i: usize) {
+    unsafe {
+        if i != CUR {
+            let l3 = procs()[i].l3;
+            set_l4_0(l3 | PTE_P | PTE_W | PTE_U);
+            CUR = i;
+        }
+    }
+}
+
+/// Zumbis que ninguém vai recolher (órfãos) saem da tabela. O atual fica (o escalonador
+/// ainda está "dentro" dele).
+pub fn drop_orphan_zombies() {
+    while let Some(i) = procs().iter().enumerate().position(|(i, q)| i != cur_index() && q.ppid == 1 && q.zombie.is_some()) {
+        remove_proc(i);
+    }
+}
+
+/// Tira um processo (zumbi recolhido) da tabela, sem mexer no atual.
+fn remove_proc(i: usize) {
+    unsafe {
+        let _ = procs().remove(i);
+        if i < CUR {
+            CUR -= 1;
+        }
+    }
 }
 
 #[allow(static_mut_refs)]
 pub fn current() -> &'static mut Process {
-    unsafe { CURRENT.as_deref_mut().expect("nenhum processo Linux ativo") }
+    unsafe { PROCS.get_mut(CUR).map(|b| &mut **b).expect("nenhum processo Linux ativo") }
 }
 
 // ---- CPU: syscall/sysret, SSE/AVX --------------------------------------------
@@ -386,95 +421,117 @@ fn encode(e: Exit) -> i64 {
     }
 }
 
-/// O processo atual terminou. Se ele for filho de um `fork`, o pai continua de onde
-/// parou (o fork devolve o pid do filho); senão a execução toda acaba.
-#[allow(static_mut_refs)]
+/// O processo atual terminou. Vira zumbi (a memória volta na hora), o pai recebe
+/// SIGCHLD e quem estava no wait4 acorda. Se for o processo que o Terminal iniciou, a
+/// execução inteira acaba (os que sobraram em segundo plano são encerrados).
 pub fn exit_process(e: Exit) -> ! {
-    unsafe {
-        if let Some(mut parent) = PARENTS.pop() {
-            let mut child = CURRENT.take().unwrap();
-            child.destroy();
-            ZOMBIES.push((child.ppid, child.pid, e));
-            set_l4_0(parent.l3 | PTE_P | PTE_W | PTE_U);
-            let (frame, rsp, _fs) = parent.resume.take().unwrap();
-            let mut ctx = sched::TrapFrame::from_syscall(&frame, rsp);
-            ctx.rax = child.pid;
-            // FS e SSE/AVX da thread do pai que chamou o fork (o filho mexeu neles).
-            sched::me(&mut parent).load_cpu();
-            parent.slice_start = crate::interrupts::ticks();
-            signal::child_exited(&mut parent, child.pid, e);
-            drop(child);
-            CURRENT = Some(parent);
-            signal::prepare(&mut ctx);
-            sched::resume(ctx)
-        }
-        exit_to_kernel_raw(encode(e))
+    let p = current();
+    if p.pid == ROOT_PID {
+        unsafe { exit_to_kernel_raw(encode(e)) }
     }
+    // Sai do espaço de endereços antes de devolver as tabelas dele.
+    set_l4_0(0);
+    p.destroy();
+    p.threads.clear();
+    p.zombie = Some(e);
+    let (pid, ppid) = (p.pid, p.ppid);
+    // Filhos órfãos: ninguém vai recolher (os zumbis entre eles somem no escalonador).
+    for q in procs().iter_mut().filter(|q| q.ppid == pid) {
+        q.ppid = 1;
+    }
+    // Pai: SIGCHLD e acorda quem espera (wait4 ou vfork).
+    match find_proc(ppid) {
+        Some(parent) => {
+            let act = parent.sigactions[signal::SIGCHLD as usize];
+            signal::child_exited(parent, pid, e);
+            sched::wake_waiters(parent, pid);
+            if act.handler == signal::SIG_IGN || act.flags & 2 != 0 {
+                // SIGCHLD ignorado / SA_NOCLDWAIT: o filho não fica zumbi
+                current().ppid = 1;
+            }
+        }
+        None => current().ppid = 1,
+    }
+    sched::schedule()
 }
 
-/// Ctrl+C: encerra todos os processos desta execução de uma vez.
+/// Ctrl+C duplo / deadlock: encerra todos os processos desta execução de uma vez.
 pub fn abort_all(sig: i32) -> ! {
     unsafe { exit_to_kernel_raw(encode(Exit::Signal(sig))) }
 }
 
-/// Recolhe um filho que terminou (para o wait4).
-#[allow(static_mut_refs)]
+/// Recolhe um filho que terminou (para o wait4). `pid` como no wait4: -1/0 = qualquer.
 pub fn reap(ppid: u64, pid: i64) -> Option<(u64, Exit)> {
-    unsafe {
-        let i = ZOMBIES.iter().position(|z| z.0 == ppid && (pid <= 0 || z.1 == pid as u64))?;
-        let z = ZOMBIES.remove(i);
-        Some((z.1, z.2))
-    }
+    let i = procs().iter().position(|q| q.ppid == ppid && q.zombie.is_some() && (pid <= 0 || q.pid == pid as u64))?;
+    let (cpid, e) = (procs()[i].pid, procs()[i].zombie.unwrap());
+    remove_proc(i);
+    Some((cpid, e))
 }
 
-/// fork(): copia o processo atual inteiro e passa a rodar a cópia (o filho).
-/// `frame` é o estado do pai, retomado quando o filho terminar.
-#[allow(static_mut_refs)]
+/// O processo tem algum filho (vivo ou zumbi) que combine com `pid`?
+pub fn has_child(ppid: u64, pid: i64) -> bool {
+    procs().iter().any(|q| q.ppid == ppid && (pid <= 0 || q.pid == pid as u64))
+}
+
+/// fork()/clone() sem CLONE_VM: copia o processo atual. O filho fica pronto para rodar
+/// voltando da mesma syscall com rax = 0; o pai continua na hora (recebe o pid).
 pub fn fork(frame: &SyscallFrame, child_stack: u64) -> Result<u64, &'static str> {
-    unsafe {
-        if PARENTS.len() >= 16 {
-            return Err("processos demais");
-        }
-        let parent = CURRENT.as_deref_mut().unwrap();
-        let l3 = memory::alloc_frame().ok_or("sem memória")?;
-        NEXT_PID += 1;
-        let mut child = Box::new(Process {
-            l3,
-            vmas: parent.vmas.clone(),
-            brk_start: parent.brk_start,
-            brk: parent.brk,
-            mmap_next: parent.mmap_next,
-            fds: parent.fds.clone(),
-            cwd: parent.cwd.clone(),
-            exe: parent.exe.clone(),
-            pid: NEXT_PID,
-            ppid: parent.pid,
-            resume: None,
-            threads: vec![sched::Thread::new(NEXT_PID)],
-            cur: 0,
-            slice_start: crate::interrupts::ticks(),
-            sigactions: signal::fork_actions(parent),
-            sig_pending: Vec::new(),
-            itimer: None,
-        });
-        child.threads[0].sigmask = sched::me(parent).sigmask;
-        child.threads[0].altstack = sched::me(parent).altstack;
-        if !parent.copy_pages_to(&mut child) {
-            child.destroy();
-            return Err("sem memória");
-        }
-        let fs = Msr::new(MSR_FS_BASE).read();
-        let rsp = if child_stack != 0 { child_stack } else { USER_RSP };
-        parent.resume = Some((*frame, USER_RSP, fs));
-        // Só a thread que chamou o fork existe no filho (como no Linux).
-        sched::me(parent).save_cpu();
-        let pid = child.pid;
-        PARENTS.push(CURRENT.take().unwrap());
-        CURRENT = Some(child);
-        set_l4_0(l3 | PTE_P | PTE_W | PTE_U);
-        USER_RSP = rsp;
-        Ok(pid)
+    let live = procs().iter().filter(|q| q.zombie.is_none()).count();
+    if live >= 64 {
+        return Err("processos demais");
     }
+    let parent = current();
+    let l3 = memory::alloc_frame().ok_or("sem memória")?;
+    let pid = new_pid();
+    let mut child = Box::new(Process {
+        l3,
+        vmas: parent.vmas.clone(),
+        brk_start: parent.brk_start,
+        brk: parent.brk,
+        mmap_next: parent.mmap_next,
+        fds: parent.fds.clone(),
+        cwd: parent.cwd.clone(),
+        exe: parent.exe.clone(),
+        pid,
+        ppid: parent.pid,
+        zombie: None,
+        threads: vec![sched::Thread::new(pid)],
+        cur: 0,
+        slice_start: crate::interrupts::ticks(),
+        sigactions: signal::fork_actions(parent),
+        sig_pending: Vec::new(),
+        itimer: None,
+    });
+    if !parent.copy_pages_to(&mut child) {
+        child.destroy();
+        return Err("sem memória");
+    }
+    // Só a thread que chamou o fork existe no filho (como no Linux), com os mesmos
+    // registradores, TLS e SSE/AVX.
+    let me = sched::me(parent);
+    me.save_cpu();
+    let t = &mut child.threads[0];
+    t.ctx = sched::TrapFrame::from_syscall(frame, if child_stack != 0 { child_stack } else { user_rsp() });
+    t.ctx.rax = 0;
+    t.fs = me.fs;
+    t.fpu.0.copy_from_slice(&me.fpu.0);
+    t.fpu_valid = true;
+    t.sigmask = me.sigmask;
+    t.altstack = me.altstack;
+    t.state = sched::State::Ready;
+    procs().push(child);
+    Ok(pid)
+}
+
+/// Escreve um u32 na memória de outro processo (pelas tabelas de páginas dele).
+pub fn write_u32_in(p: &mut Process, va: u64, v: u32) -> bool {
+    if va % 4 != 0 || !p.in_vma(va) || !p.map_page(va) {
+        return false;
+    }
+    let Some(e) = p.pte(va & !(PAGE - 1), false) else { return false };
+    let phys = (*e & PTE_ADDR) + (va & (PAGE - 1));
+    unsafe { core::ptr::write_volatile(memory::phys_to_virt(phys) as *mut u32, v) };
+    true
 }
 
 /// Grava a saída do programa (o Terminal mostra quando a execução termina).
@@ -514,7 +571,7 @@ fn table(phys: u64) -> &'static mut [u64; 512] {
 
 impl Process {
     /// Entrada de nível 1 (PTE) para `va`, criando as tabelas intermediárias se `create`.
-    fn pte(&mut self, va: u64, create: bool) -> Option<&'static mut u64> {
+    pub fn pte(&mut self, va: u64, create: bool) -> Option<&'static mut u64> {
         if va >= USER_END {
             return None;
         }
@@ -699,6 +756,9 @@ impl Process {
 
     /// Fecha os arquivos e devolve toda a memória (inclusive a tabela de nível 3).
     fn destroy(&mut self) {
+        if self.l3 == 0 {
+            return;
+        }
         for fd in self.fds.drain(..).flatten() {
             if Rc::strong_count(&fd) == 1 {
                 fd.borrow_mut().close();
@@ -777,10 +837,10 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         fds: std_fds(),
         cwd: String::from("/home"),
         exe: resolved.clone(),
-        pid: 100,
+        pid: ROOT_PID,
         ppid: 1,
-        resume: None,
-        threads: vec![sched::Thread::new(100)],
+        zombie: None,
+        threads: vec![sched::Thread::new(ROOT_PID)],
         cur: 0,
         slice_start: crate::interrupts::ticks(),
         sigactions: [signal::SigAction::default(); signal::NSIG + 1],
@@ -788,8 +848,9 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         itimer: None,
     });
     unsafe {
-        CURRENT = Some(proc);
-        NEXT_PID = 100;
+        PROCS = vec![proc];
+        CUR = 0;
+        NEXT_PID = ROOT_PID;
         OUTPUT = Vec::new();
     }
     OUTPUT_CUT.store(false, Ordering::Relaxed);
@@ -826,17 +887,14 @@ pub fn run(path: &str, argv: &[String]) -> Result<RunResult, &'static str> {
         }
     };
 
-    // Desmonta o processo (e os pais, se foi um Ctrl+C no meio de um fork).
-    #[allow(static_mut_refs)]
-    unsafe {
-        if let Some(mut p) = CURRENT.take() {
+    // Desmonta todos os processos (os que ficaram em segundo plano também).
+    set_l4_0(0);
+    for mut p in core::mem::take(procs()) {
+        if p.zombie.is_none() {
             p.destroy();
         }
-        while let Some(mut p) = PARENTS.pop() {
-            p.destroy();
-        }
-        ZOMBIES.clear();
     }
+    unsafe { CUR = 0 };
     net::reset();
     set_l4_0(unsafe { SAVED_L4_0 });
     unsafe { Msr::new(MSR_FS_BASE).write(0) };

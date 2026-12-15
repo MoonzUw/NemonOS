@@ -97,6 +97,8 @@ pub fn is_nonblock(f: &OpenFile) -> bool {
 /// Quem espera de fato é o `dispatch`, depois que a syscall já soltou tudo o que
 /// segurava (um `Rc` de socket preso numa pilha abandonada nunca seria liberado).
 pub const ERESTART: i64 = 512;
+/// Código interno: wait4/waitid esperando um filho.
+pub const ERESTART_CHILD: i64 = 513;
 
 /// Operação que bloquearia: EAGAIN se não bloqueante, senão espera e tenta de novo
 /// (reiniciável depois de um handler com SA_RESTART).

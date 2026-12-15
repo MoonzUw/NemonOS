@@ -82,6 +82,10 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         53 => super::netcalls::sys_socketpair(a[0], a[1], a[2], a[3]),
         54 => super::netcalls::sys_setsockopt(a[0], a[1], a[2], a[3], a[4]),
         55 => super::netcalls::sys_getsockopt(a[0], a[1], a[2], a[3], a[4]),
+        299 => super::netcalls::sys_recvmmsg(a[0], a[1], a[2], a[3]),
+        307 => super::netcalls::sys_sendmmsg(a[0], a[1], a[2], a[3]),
+        98 => sys_getrusage(a[1]),
+        100 => sys_times(a[0]),
         213 => super::poll::sys_epoll_create(0),
         291 => super::poll::sys_epoll_create(a[0]),
         233 => super::poll::sys_epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -125,14 +129,16 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         39 => Ok(current().pid),
         186 => Ok(sched::me(current()).tid), // gettid
         56 => sys_clone(f, a[0], a[1], a[2], a[3], a[4]),
-        57 | 58 => sys_clone(f, 17, 0, 0, 0, 0), // fork, vfork
+        57 => sys_clone(f, 17, 0, 0, 0, 0),                // fork
+        58 => sys_clone(f, 17 | CLONE_VFORK, 0, 0, 0, 0), // vfork
+        247 => sys_waitid(a[0], a[1] as i64, a[2], a[3]),
         59 => sys_execve(f, a[0], a[1], a[2]),
         60 if sched::live_threads(current()) > 1 => sched::exit_thread(), // só esta thread
         60 | 231 => {
             flush_all();
             super::exit_process(Exit::Code(a[0] as i32))
         }
-        61 => sys_wait4(a[0] as i64, a[1], a[2]),
+        61 => sys_wait4(a[0] as i32 as i64, a[1], a[2]),
         62 => super::signal::sys_kill(a[0], a[1]),
         200 => super::signal::sys_tkill(a[0], a[1]),
         234 => super::signal::sys_tkill(a[1], a[2]),
@@ -193,9 +199,17 @@ pub extern "C" fn dispatch(f: &mut SyscallFrame) {
         }
     };
     // Espera: a syscall já soltou tudo; agora a thread sai da CPU e roda de novo depois.
-    if r == Err(super::poll::ERESTART) {
-        let t = sched::me(current());
+    if r == Err(super::poll::ERESTART) || r == Err(super::poll::ERESTART_CHILD) {
+        let p = current();
+        let t = sched::me(p);
         let (restartable, deadline) = (t.restartable, t.wait_deadline);
+        if super::signal::has_deliverable(p) {
+            sched::interrupt_restart(f, restartable);
+        }
+        if r == Err(super::poll::ERESTART_CHILD) {
+            // wait4/waitid: dorme até um filho terminar (o exit dele acorda esta thread).
+            sched::block_restart(f, State::WaitChild, true, None);
+        }
         sched::block_restart(f, State::Sleep(crate::interrupts::ticks() + 1), restartable, deadline);
     }
     if TRACE { crate::serial_println!("[sc] {}({:#x},{:#x},{:#x},{:#x}) = {:?}", nr, a[0], a[1], a[2], a[3], r); }
@@ -250,6 +264,8 @@ fn user_cstr(p: &mut Process, addr: u64) -> Result<String, i64> {
 
 fn user_path(p: &mut Process, dirfd: u64, addr: u64) -> Result<String, i64> {
     let s = user_cstr(p, addr)?;
+    // dirfd é um `int` no Linux: os 32 bits de cima não contam (-100 chega como 0xffffff9c).
+    let dirfd = dirfd as i32 as i64 as u64;
     let base = if s.starts_with('/') || dirfd as i64 == AT_FDCWD {
         p.cwd.clone()
     } else {
@@ -260,7 +276,11 @@ fn user_path(p: &mut Process, dirfd: u64, addr: u64) -> Result<String, i64> {
         }
         b.path.clone()
     };
-    Ok(vfs::normalize(&base, &s))
+    let full = vfs::normalize(&base, &s);
+    if TRACE {
+        crate::serial_println!("[path] pid {} cwd {} {:?} -> {}", p.pid, p.cwd, s, full);
+    }
+    Ok(full)
 }
 
 // ---- Descritores ---------------------------------------------------------------------
@@ -382,10 +402,8 @@ fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
         Kind::Dir { .. } => return Err(EISDIR),
         Kind::PipeWrite(pipe) => {
             let mut q = pipe.borrow_mut();
-            if q.readers == 0 || q.data.len() + data.len() > PIPE_MAX {
-                // Quem lê só roda depois que quem escreve termina; um escritor sem fim
-                // (ex.: `yes | head`) ganharia memória para sempre. Como no Linux quando
-                // o leitor fecha o pipe: SIGPIPE.
+            if q.readers == 0 {
+                // Ninguém vai ler (o leitor fechou): SIGPIPE, como no Linux.
                 drop(q);
                 let p = current();
                 let cur = p.cur;
@@ -400,7 +418,7 @@ fn write_from(p: &mut Process, f: &mut OpenFile, data: &[u8]) -> R {
 }
 
 /// read em qualquer tipo de arquivo, com espera para sockets, pipes e eventfd.
-fn do_read(p: &mut Process, f: &FileRef, buf: &mut [u8]) -> R {
+fn do_read(_p: &mut Process, f: &FileRef, buf: &mut [u8]) -> R {
     use super::poll;
     enum K {
         Sock(super::net::SockRef),
@@ -427,11 +445,8 @@ fn do_read(p: &mut Process, f: &FileRef, buf: &mut [u8]) -> R {
             Err(EAGAIN) => Err(poll::wait_or_eagain(nb)),
             r => r,
         },
-        K::PipeEmpty if nb => Err(EAGAIN),
-        // Quem escreve é outra thread deste processo: espera. Se for um processo pai
-        // parado no fork (o filho roda até o fim), esperar travaria: fim de arquivo.
-        K::PipeEmpty if sched::others_alive(p) => Err(poll::wait_or_eagain(false)),
-        K::PipeEmpty => Ok(0),
+        // Pipe vazio com alguém que ainda pode escrever: espera (ou EAGAIN).
+        K::PipeEmpty => Err(poll::wait_or_eagain(nb)),
         K::Plain => read_into(&mut f.borrow_mut(), buf, None),
     }
 }
@@ -452,7 +467,7 @@ fn do_write(p: &mut Process, f: &FileRef, data: &[u8]) -> R {
             Kind::EventFd(e) => K::Ev(e.clone()),
             Kind::PipeWrite(pipe) => {
                 let q = pipe.borrow();
-                if q.readers > 0 && q.data.len() + data.len() > PIPE_MAX && sched::others_alive(p) {
+                if q.readers > 0 && q.data.len() + data.len() > PIPE_MAX {
                     K::PipeFull(PIPE_MAX.saturating_sub(q.data.len()))
                 } else {
                     K::Plain
@@ -468,7 +483,7 @@ fn do_write(p: &mut Process, f: &FileRef, data: &[u8]) -> R {
             Err(EAGAIN) => Err(poll::wait_or_eagain(nb)),
             r => r,
         },
-        // Pipe cheio e quem lê é outra thread: escreve o que cabe, ou espera.
+        // Pipe cheio: escreve o que cabe, ou espera quem lê esvaziar.
         K::PipeFull(room) if room > 0 => write_from(p, &mut f.borrow_mut(), &data[..room]),
         K::PipeFull(_) => Err(poll::wait_or_eagain(nb)),
         K::Plain => write_from(p, &mut f.borrow_mut(), data),
@@ -510,7 +525,8 @@ fn sys_sendfile(out_fd: u64, in_fd: u64, off_ptr: u64, count: u64) -> R {
     } else {
         read_into(&mut src.borrow_mut(), &mut buf, None)?
     };
-    write_from(p, &mut dst.borrow_mut(), &buf[..n as usize])
+    // destino pode ser socket, pipe... (o httpd do BusyBox manda arquivos assim)
+    do_write(p, &dst, &buf[..n as usize])
 }
 
 fn iovecs(p: &mut Process, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
@@ -1121,6 +1137,22 @@ fn sys_clock_nanosleep(f: &SyscallFrame, id: u64, flags: u64, req: u64) -> R {
 
 // ---- Sistema ------------------------------------------------------------------------------------
 
+/// times: o NemonOS ainda não mede o tempo de CPU por processo; devolve zeros e o
+/// relógio desde o boot (em ticks de 100 Hz, como o Linux).
+fn sys_times(buf: u64) -> R {
+    if buf != 0 {
+        user_buf(current(), buf, 32)?.fill(0);
+    }
+    Ok(crate::interrupts::ticks() / (crate::interrupts::TICK_HZ / 100))
+}
+
+fn sys_getrusage(buf: u64) -> R {
+    if buf != 0 {
+        user_buf(current(), buf, 144)?.fill(0);
+    }
+    Ok(0)
+}
+
 fn sys_uname(buf: u64) -> R {
     let b = user_buf(current(), buf, 65 * 6)?;
     b.fill(0);
@@ -1211,6 +1243,7 @@ fn sys_getrandom(buf: u64, len: u64) -> R {
 
 const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x10000;
+const CLONE_VFORK: u64 = 0x4000;
 use sched::{CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_SETTLS};
 
 fn sys_clone(f: &mut SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
@@ -1225,23 +1258,32 @@ fn sys_clone(f: &mut SyscallFrame, flags: u64, stack: u64, ptid: u64, ctid: u64,
         return Err(EINVAL);
     }
     let pid = super::fork(f, stack).map_err(|_| ENOMEM)?;
-    // Agora estamos no filho.
+    // O pai continua aqui; o filho já está na tabela, pronto para rodar.
     let p = current();
-    if flags & sched::CLONE_CHILD_CLEARTID != 0 {
-        sched::me(p).clear_tid = ctid;
-    }
-    if flags & CLONE_SETTLS != 0 {
-        unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(tls) };
+    let child = super::find_proc(pid).ok_or(ENOMEM)?;
+    {
+        let t = &mut child.threads[0];
+        if flags & sched::CLONE_CHILD_CLEARTID != 0 {
+            t.clear_tid = ctid;
+        }
+        if flags & CLONE_SETTLS != 0 {
+            t.fs = tls;
+        }
     }
     if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-        let _ = user_buf(p, ctid, 4).map(|b| b.copy_from_slice(&(pid as u32).to_le_bytes()));
+        super::write_u32_in(child, ctid, pid as u32);
     }
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
         let _ = user_buf(p, ptid, 4).map(|b| b.copy_from_slice(&(pid as u32).to_le_bytes()));
     }
-    Ok(0)
+    if flags & CLONE_VFORK != 0 {
+        // vfork: o pai espera o filho fazer execve ou terminar.
+        sched::block(f, State::Vfork(pid), pid);
+    }
+    Ok(pid)
 }
 
+/// wait4: recolhe um filho que terminou; sem nenhum ainda, espera.
 fn sys_wait4(pid: i64, status: u64, options: u64) -> R {
     let p = current();
     match super::reap(p.pid, pid) {
@@ -1255,8 +1297,55 @@ fn sys_wait4(pid: i64, status: u64, options: u64) -> R {
             }
             Ok(cpid)
         }
+        None if !super::has_child(p.pid, pid) => Err(ECHILD),
         None if options & 1 != 0 => Ok(0), // WNOHANG
-        None => Err(ECHILD),
+        None => {
+            let t = sched::me(p);
+            t.restartable = true;
+            t.wait_deadline = None;
+            Err(super::poll::ERESTART_CHILD)
+        }
+    }
+}
+
+/// waitid(idtype, id, siginfo, options): como o wait4, com o resultado num siginfo.
+fn sys_waitid(idtype: u64, id: i64, info: u64, options: u64) -> R {
+    let pid = match idtype {
+        0 => -1, // P_ALL
+        1 => id, // P_PID
+        2 => 0,  // P_PGID: todos (um grupo só)
+        _ => return Err(EINVAL),
+    };
+    let p = current();
+    match super::reap(p.pid, pid) {
+        Some((cpid, e)) => {
+            if info != 0 {
+                let b = user_buf(p, info, 128)?;
+                b.fill(0);
+                let (code, st) = match e {
+                    Exit::Code(c) => (1, c), // CLD_EXITED
+                    Exit::Signal(s) => (2, s), // CLD_KILLED
+                };
+                b[0..4].copy_from_slice(&17i32.to_le_bytes());
+                b[8..12].copy_from_slice(&(code as i32).to_le_bytes());
+                b[16..20].copy_from_slice(&(cpid as i32).to_le_bytes());
+                b[24..28].copy_from_slice(&st.to_le_bytes());
+            }
+            Ok(0)
+        }
+        None if !super::has_child(p.pid, pid) => Err(ECHILD),
+        None if options & 1 != 0 => {
+            if info != 0 {
+                user_buf(p, info, 128)?.fill(0);
+            }
+            Ok(0)
+        }
+        None => {
+            let t = sched::me(p);
+            t.restartable = true;
+            t.wait_deadline = None;
+            Err(super::poll::ERESTART_CHILD)
+        }
     }
 }
 
@@ -1332,6 +1421,15 @@ fn sys_execve(f: &mut SyscallFrame, path: u64, argv: u64, envp: u64) -> R {
     p.threads.push(t);
     p.cur = 0;
     super::signal::exec_reset(p);
+    // vfork: o pai pode continuar agora.
+    let (pid, ppid) = (p.pid, p.ppid);
+    if let Some(parent) = super::find_proc(ppid) {
+        for t in parent.threads.iter_mut() {
+            if t.state == State::Vfork(pid) {
+                t.state = State::Ready;
+            }
+        }
+    }
     match super::elf::load(p, img.as_slice(), &full, &argv, &envp) {
         Ok((entry, sp)) => {
             unsafe { x86_64::registers::model_specific::Msr::new(super::MSR_FS_BASE).write(0) };
