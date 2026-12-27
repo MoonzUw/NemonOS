@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use pic8259::ChainedPics;
 use spin::Mutex;
 use x86_64::instructions::port::Port;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
@@ -229,11 +229,28 @@ pub fn init() {
     let mut ready = IDT_READY.lock();
     if !*ready {
         let mut idt = alloc::boxed::Box::new(InterruptDescriptorTable::new());
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.general_protection_fault.set_handler_fn(gpf_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.double_fault.set_handler_fn(double_fault_handler);
-        idt[InterruptIndex::Timer as u8].set_handler_fn(timer_interrupt_handler);
+        // Exceções: stubs que salvam todos os registradores (veja exceptions.rs), para
+        // os sinais SIGSEGV/SIGILL/SIGFPE poderem ir para o handler do programa.
+        unsafe {
+            use crate::exceptions as e;
+            use x86_64::VirtAddr;
+            let a = |f: unsafe extern "C" fn()| VirtAddr::new(f as *const () as u64);
+            idt.divide_error.set_handler_addr(a(e::divide_error));
+            idt.breakpoint.set_handler_addr(a(e::breakpoint)).set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            idt.invalid_opcode.set_handler_addr(a(e::invalid_opcode));
+            idt.stack_segment_fault.set_handler_addr(a(e::stack_segment));
+            idt.general_protection_fault.set_handler_addr(a(e::general_protection));
+            idt.page_fault.set_handler_addr(a(e::page_fault));
+            idt.x87_floating_point.set_handler_addr(a(e::x87_fp));
+            idt.alignment_check.set_handler_addr(a(e::alignment_check));
+            idt.simd_floating_point.set_handler_addr(a(e::simd_fp));
+            idt.double_fault.set_handler_fn(double_fault_handler).set_stack_index(crate::gdt::DOUBLE_FAULT_IST);
+        }
+        // O timer tem um stub próprio que salva todos os registradores: é ele que troca
+        // de thread nos programas Linux (veja linux/sched.rs).
+        unsafe {
+            idt[InterruptIndex::Timer as u8].set_handler_addr(x86_64::VirtAddr::new(crate::linux::sched::timer_entry as *const () as u64));
+        }
         idt[InterruptIndex::Keyboard as u8].set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Mouse as u8].set_handler_fn(mouse_interrupt_handler);
         let static_idt: &'static InterruptDescriptorTable = alloc::boxed::Box::leak(idt);
@@ -455,29 +472,6 @@ pub fn shutdown() -> ! {
     }
 }
 
-extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {}
-
-extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
-    crate::serial_println!("[EXC] GENERAL PROTECTION FAULT err={:#x}\n{:#?}", error_code, stack_frame);
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
-extern "x86-interrupt" fn page_fault_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
-    let cr2 = x86_64::registers::control::Cr2::read_raw();
-    crate::serial_println!("[EXC] PAGE FAULT err={:?} cr2={:#x} rip={:#x}", error_code, cr2, stack_frame.instruction_pointer.as_u64());
-    // Valores da pilha: ajudam a achar quem chamou (endereços de retorno).
-    let sp = stack_frame.stack_pointer.as_u64() as *const u64;
-    for i in 0..48 {
-        let v = unsafe { core::ptr::read_volatile(sp.add(i)) };
-        crate::serial_println!("  [rsp+{:#x}] = {:#x}", i * 8, v);
-    }
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
 extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame, error_code: u64) -> ! {
     crate::serial_println!("[EXC] DOUBLE FAULT err={:#x}\n{:#?}", error_code, stack_frame);
     loop {
@@ -485,10 +479,15 @@ extern "x86-interrupt" fn double_fault_handler(stack_frame: InterruptStackFrame,
     }
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+/// Chamado pelo stub `timer_entry` com todos os registradores salvos em `frame`.
+pub extern "C" fn timer_tick(frame: &mut crate::linux::sched::TrapFrame) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer as u8);
+    }
+    // Programa Linux em ring 3: Ctrl+C, sleeps vencidos e troca de thread.
+    if frame.cs & 3 == 3 {
+        crate::linux::sched::on_timer_user(frame);
     }
 }
 
@@ -733,6 +732,11 @@ fn handle_scancode(sc: u8) {
     if let Some(ev) = special {
         DEAD_KEY.store(0, Ordering::Relaxed);
         push_key(ev);
+        return;
+    }
+    if ctrl && !is_e0 && code == 0x2E {
+        // Ctrl+C: interrompe o programa Linux em execução
+        crate::linux::request_kill();
         return;
     }
     if ctrl || alt {

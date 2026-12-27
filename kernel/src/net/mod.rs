@@ -1,115 +1,248 @@
-//! Rede: drivers modulares + uma pilha mínima (Ethernet, ARP, IPv4, ICMP, UDP/DHCP).
+//! Rede de verdade: drivers modulares + pilha TCP/IP (smoltcp).
 //!
-//! Cada driver só implementa `NetDriver` (enviar/receber quadros). Para adicionar uma
-//! placa nova basta criar o módulo e colocar a função `probe` na lista `PROBES`.
-//! Tudo funciona por "polling": `poll()` é chamado a cada volta do laço do kernel.
+//! - Cada driver só implementa `NetDriver` (enviar/receber quadros, sem interrupções).
+//!   Para adicionar uma placa: crie o módulo e ponha a função `probe` em `PROBES`.
+//! - No boot o kernel usa a primeira placa de rede com driver e pede um endereço por DHCP (no QEMU com
+//!   `-nic user` vem 10.0.2.15, roteador 10.0.2.2, DNS 10.0.2.3).
+//! - `poll()` é chamado o tempo todo (laço do desktop, escalonador, timer em ring 3):
+//!   processa pacotes que chegaram, retransmissões e temporizadores do TCP.
+//! - A camada Linux (`linux/net.rs`) usa as funções daqui para sockets TCP, UDP e ICMP
+//!   que saem do computador. O loopback (127.0.0.1) continua sendo resolvido lá mesmo.
 
 mod e1000;
 mod rtl8139;
 
-use crate::interrupts;
-use crate::pci::Device;
+use crate::pci;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
+use smoltcp::phy::{self, DeviceCapabilities, Medium};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
+
+const TCP_BUF: usize = 128 * 1024;
+const UDP_PACKETS: usize = 64;
+const UDP_BUF: usize = 64 * 1024;
 
 pub trait NetDriver: Send {
     fn name(&self) -> &'static str;
     fn mac(&self) -> [u8; 6];
     fn link_up(&self) -> bool;
+    /// Há espaço na fila de envio agora?
+    fn tx_ready(&self) -> bool;
+    /// Quantos pacotes seguidos a placa aguenta receber.
+    fn burst(&self) -> usize;
     fn send(&mut self, frame: &[u8]) -> Result<(), &'static str>;
     /// `None` = nada para ler; `Some(0)` = quadro descartado; `Some(n)` = quadro em `out[..n]`.
     fn recv(&mut self, out: &mut [u8]) -> Option<usize>;
 }
 
-type Probe = fn(&Device) -> Result<Option<Box<dyn NetDriver>>, &'static str>;
+type Probe = fn(&pci::Device) -> Result<Option<Box<dyn NetDriver>>, &'static str>;
 const PROBES: &[Probe] = &[e1000::probe, rtl8139::probe];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Dhcp {
-    Off,
-    Discover { xid: u32, sent: u64, tries: u8 },
-    Request { xid: u32, sent: u64, tries: u8, offer: [u8; 4], server: [u8; 4] },
-    Bound,
-    Failed,
-}
-
-struct Iface {
+/// Liga um `NetDriver` à pilha smoltcp.
+struct Phy {
     drv: Box<dyn NetDriver>,
-    pci: String,
-    mac: [u8; 6],
-    ip: [u8; 4],
-    mask: [u8; 4],
-    gw: [u8; 4],
-    dns: [u8; 4],
-    dhcp: Dhcp,
-    arp: Vec<([u8; 4], [u8; 6])>,
-    /// (sequência, resposta recebida em ticks)
-    ping_reply: Option<(u16, u64)>,
-    rx: u64,
-    tx: u64,
-    ip_id: u16,
+    rx_packets: u64,
+    tx_packets: u64,
 }
 
-static IFACES: Mutex<Vec<Iface>> = Mutex::new(Vec::new());
-/// Placas de rede encontradas mas sem driver (ou que falharam), para o `net`.
-static UNSUPPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct RxTok(Vec<u8>);
+struct TxTok<'a>(&'a mut Phy);
 
-const BROADCAST: [u8; 6] = [0xFF; 6];
+impl phy::RxToken for RxTok {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
 
-/// Procura placas de rede entre os dispositivos PCI e ativa as que têm driver.
-pub fn init(devices: &[Device]) {
-    let mut ifaces = Vec::new();
-    let mut unsupported = Vec::new();
-    for dev in devices.iter().filter(|d| d.class == 0x02) {
-        let mut done = false;
-        for probe in PROBES {
-            match probe(dev) {
-                Ok(Some(drv)) => {
-                    let mac = drv.mac();
-                    crate::serial_println!("[net] {} em {} MAC {}", drv.name(), dev.location(), fmt_mac(&mac));
-                    ifaces.push(Iface {
-                        drv,
-                        pci: dev.location(),
-                        mac,
-                        ip: [0; 4],
-                        mask: [0; 4],
-                        gw: [0; 4],
-                        dns: [0; 4],
-                        dhcp: Dhcp::Off,
-                        arp: Vec::new(),
-                        ping_reply: None,
-                        rx: 0,
-                        tx: 0,
-                        ip_id: 1,
-                    });
-                    done = true;
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    crate::serial_println!("[net] {:04x}:{:04x} em {}: {}", dev.vendor, dev.device, dev.location(), e);
-                    unsupported.push(format!("{:04x}:{:04x} ({}): erro: {}", dev.vendor, dev.device, dev.location(), e));
-                    done = true;
-                    break;
+impl phy::TxToken for TxTok<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = [0u8; 1536];
+        let frame = &mut buf[..len];
+        let r = f(frame);
+        if self.0.drv.send(frame).is_ok() {
+            self.0.tx_packets += 1;
+        }
+        r
+    }
+}
+
+impl phy::Device for Phy {
+    type RxToken<'a> = RxTok;
+    type TxToken<'a> = TxTok<'a>;
+
+    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
+        if !self.drv.tx_ready() {
+            return None;
+        }
+        let mut buf = [0u8; 2048];
+        loop {
+            match self.drv.recv(&mut buf)? {
+                0 => continue,
+                n => {
+                    self.rx_packets += 1;
+                    return Some((RxTok(buf[..n].to_vec()), TxTok(self)));
                 }
             }
         }
-        if !done {
-            unsupported.push(format!("{:04x}:{:04x} {} ({}): sem driver", dev.vendor, dev.device, crate::pci::vendor_name(dev.vendor), dev.location()));
+    }
+
+    fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
+        if self.drv.tx_ready() { Some(TxTok(self)) } else { None }
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.max_transmission_unit = 1514;
+        c.max_burst_size = Some(self.drv.burst());
+        c.medium = Medium::Ethernet;
+        c
+    }
+}
+
+struct Net {
+    dev: Phy,
+    pci: String,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    ip: Option<([u8; 4], u8)>,
+    gateway: Option<[u8; 4]>,
+    dns: Vec<[u8; 4]>,
+    /// Conexões TCP fechadas pelo programa, esperando o FIN terminar: (handle, prazo).
+    closing: Vec<(SocketHandle, u64)>,
+}
+
+static mut NET: Option<Net> = None;
+/// Placas de rede que não estão em uso (sem driver, com erro ou extras), para o `net`.
+static OTHERS: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
+
+#[allow(static_mut_refs)]
+fn net() -> Option<&'static mut Net> {
+    unsafe { NET.as_mut() }
+}
+
+fn now() -> Instant {
+    Instant::from_millis((crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ) as i64)
+}
+
+fn ms() -> u64 {
+    crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ
+}
+
+/// Escolhe a placa e começa o DHCP. Sem placa, a rede fica só no loopback.
+pub fn init(devices: &[pci::Device]) {
+    let mut chosen: Option<(Box<dyn NetDriver>, String)> = None;
+    let mut others = Vec::new();
+    for d in devices.iter().filter(|d| d.class == 0x02) {
+        let id = format!("{:04x}:{:04x} {} ({})", d.vendor, d.device, pci::vendor_name(d.vendor), d.location());
+        if chosen.is_some() {
+            others.push(format!("{}: não usada (já há uma placa ativa)", id));
+            continue;
+        }
+        let mut result = Ok(None);
+        for probe in PROBES {
+            result = probe(d);
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+        }
+        match result {
+            Ok(Some(drv)) => chosen = Some((drv, d.location())),
+            Ok(None) => others.push(format!("{}: sem driver", id)),
+            Err(e) => {
+                crate::serial_println!("[net] {}: {}", id, e);
+                others.push(format!("{}: erro: {}", id, e));
+            }
         }
     }
-    for i in ifaces.iter_mut() {
-        start_dhcp(i);
+    *OTHERS.lock() = others;
+    let Some((drv, pci)) = chosen else {
+        crate::serial_println!("[net] nenhuma placa de rede com driver (só loopback)");
+        return;
+    };
+    let mac = drv.mac();
+    crate::serial_println!("[net] {} em {} MAC {}, link {}", drv.name(), pci, fmt_mac(&mac), if drv.link_up() { "ok" } else { "desligado" });
+    let mut dev = Phy { drv, rx_packets: 0, tx_packets: 0 };
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    cfg.random_seed = unsafe { core::arch::x86_64::_rdtsc() };
+    let iface = Interface::new(cfg, &mut dev, now());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    unsafe {
+        NET = Some(Net { dev, pci, iface, sockets, dhcp, ip: None, gateway: None, dns: Vec::new(), closing: Vec::new() });
     }
-    *IFACES.lock() = ifaces;
-    *UNSUPPORTED.lock() = unsupported;
+}
+
+/// Processa a rede (pacotes, DHCP, temporizadores do TCP).
+pub fn poll() {
+    let Some(n) = net() else { return };
+    n.iface.poll(now(), &mut n.dev, &mut n.sockets);
+    let ev = n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).poll();
+    match ev {
+        Some(dhcpv4::Event::Configured(c)) => {
+            let a = c.address.address().octets();
+            let plen = c.address.prefix_len();
+            n.iface.update_ip_addrs(|addrs| {
+                addrs.clear();
+                let _ = addrs.push(IpCidr::Ipv4(c.address));
+            });
+            n.gateway = c.router.map(|r| r.octets());
+            if let Some(r) = c.router {
+                let _ = n.iface.routes_mut().add_default_ipv4_route(r);
+            } else {
+                n.iface.routes_mut().remove_default_ipv4_route();
+            }
+            n.dns = c.dns_servers.iter().map(|d| d.octets()).collect();
+            n.ip = Some((a, plen));
+            crate::serial_println!("[net] DHCP: {}.{}.{}.{}/{} roteador {:?} DNS {:?}", a[0], a[1], a[2], a[3], plen, n.gateway, n.dns);
+        }
+        Some(dhcpv4::Event::Deconfigured) => {
+            n.iface.update_ip_addrs(|a| a.clear());
+            n.iface.routes_mut().remove_default_ipv4_route();
+            if n.ip.take().is_some() {
+                crate::serial_println!("[net] DHCP: endereço perdido");
+            }
+        }
+        None => {}
+    }
+    // Conexões já fechadas pelo programa: somem quando o TCP terminar (ou depois de 60 s).
+    let t = ms();
+    let socks = &mut n.sockets;
+    n.closing.retain(|(h, deadline)| {
+        let st = socks.get::<tcp::Socket>(*h).state();
+        let done = matches!(st, tcp::State::Closed | tcp::State::TimeWait) || t > *deadline;
+        if done {
+            socks.remove(*h);
+        }
+        !done
+    });
+}
+
+// ---- Informações (para /etc/resolv.conf, /proc/net, ifconfig, Sobre) ----------------
+
+pub struct Info {
+    pub mac: [u8; 6],
+    pub ip: Option<([u8; 4], u8)>,
+    pub gateway: Option<[u8; 4]>,
+    pub dns: Vec<[u8; 4]>,
+    pub link: bool,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+pub fn info() -> Option<Info> {
+    let n = net()?;
+    Some(Info { mac: n.dev.drv.mac(), ip: n.ip, gateway: n.gateway, dns: n.dns.clone(), link: n.dev.drv.link_up(), rx: n.dev.rx_packets, tx: n.dev.tx_packets })
 }
 
 pub fn has_device() -> bool {
-    !IFACES.lock().is_empty()
+    net().is_some()
 }
 
 pub fn fmt_mac(m: &[u8; 6]) -> String {
@@ -121,432 +254,279 @@ pub fn fmt_ip(ip: &[u8; 4]) -> String {
 }
 
 pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut n = 0;
-    for part in s.split('.') {
-        if n == 4 {
-            return None;
-        }
-        out[n] = part.parse().ok()?;
-        n += 1;
-    }
-    (n == 4).then_some(out)
+    s.parse::<Ipv4Address>().ok().map(|a| a.octets())
 }
 
-/// Resumo curto para o "Sobre" e a barra de tarefas.
+/// Resumo curto para o "Sobre".
 pub fn summary() -> String {
-    let ifaces = IFACES.lock();
-    match ifaces.first() {
-        None => String::from("nenhuma placa compatível"),
-        Some(i) => {
-            let ip = if i.dhcp == Dhcp::Bound { fmt_ip(&i.ip) } else { String::from("sem IP") };
-            format!("{} - {}", i.drv.name(), ip)
-        }
+    match net() {
+        None => String::from("sem placa (só loopback)"),
+        Some(n) => match n.ip {
+            Some((ip, _)) => format!("{} - {}", fmt_ip(&ip), n.dev.drv.name()),
+            None => format!("sem IP - {}", n.dev.drv.name()),
+        },
     }
 }
 
 /// Linhas para o comando `net`.
 pub fn status() -> Vec<String> {
     let mut out = Vec::new();
-    let ifaces = IFACES.lock();
-    for (n, i) in ifaces.iter().enumerate() {
-        out.push(format!("net{}: {} (PCI {})", n, i.drv.name(), i.pci));
-        out.push(format!("  MAC {}   link {}", fmt_mac(&i.mac), if i.drv.link_up() { "conectado" } else { "desconectado" }));
-        let st = match i.dhcp {
-            Dhcp::Off => String::from("DHCP desligado"),
-            Dhcp::Discover { tries, .. } => format!("DHCP: procurando servidor (tentativa {})", tries),
-            Dhcp::Request { .. } => String::from("DHCP: pedindo endereço"),
-            Dhcp::Bound => format!("IP {}  máscara {}  gateway {}  DNS {}", fmt_ip(&i.ip), fmt_ip(&i.mask), fmt_ip(&i.gw), fmt_ip(&i.dns)),
-            Dhcp::Failed => String::from("DHCP: nenhum servidor respondeu (use 'dhcp' para tentar de novo)"),
-        };
-        out.push(format!("  {}", st));
-        out.push(format!("  pacotes: {} recebidos, {} enviados", i.rx, i.tx));
+    match net() {
+        None => out.push(String::from("Nenhuma placa de rede com driver (só loopback).")),
+        Some(n) => {
+            let d = &n.dev;
+            out.push(format!("eth0: {} (PCI {})", d.drv.name(), n.pci));
+            out.push(format!("  MAC {}   link {}", fmt_mac(&d.drv.mac()), if d.drv.link_up() { "conectado" } else { "desconectado" }));
+            match n.ip {
+                None => out.push(String::from("  DHCP: procurando servidor")),
+                Some((ip, plen)) => {
+                    let gw = n.gateway.map_or(String::from("nenhum"), |g| fmt_ip(&g));
+                    let dns: Vec<String> = n.dns.iter().map(fmt_ip).collect();
+                    out.push(format!("  IP {}/{}  gateway {}  DNS {}", fmt_ip(&ip), plen, gw, dns.join(" ")));
+                }
+            }
+            out.push(format!("  pacotes: {} recebidos, {} enviados", d.rx_packets, d.tx_packets));
+        }
     }
-    if ifaces.is_empty() {
-        out.push(String::from("Nenhuma placa de rede com driver."));
-    }
-    for u in UNSUPPORTED.lock().iter() {
-        out.push(format!("  outra placa: {}", u));
+    for o in OTHERS.lock().iter() {
+        out.push(format!("  outra placa: {}", o));
     }
     out
 }
 
-// ---- Montagem de pacotes ------------------------------------------------------------
-
-fn checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn eth(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(14 + payload.len());
-    f.extend_from_slice(&dst);
-    f.extend_from_slice(&src);
-    f.extend_from_slice(&ethertype.to_be_bytes());
-    f.extend_from_slice(payload);
-    f
-}
-
-fn ipv4(i: &mut Iface, src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
-    let total = 20 + payload.len();
-    let mut p = Vec::with_capacity(total);
-    p.extend_from_slice(&[0x45, 0]);
-    p.extend_from_slice(&(total as u16).to_be_bytes());
-    p.extend_from_slice(&i.ip_id.to_be_bytes());
-    i.ip_id = i.ip_id.wrapping_add(1);
-    p.extend_from_slice(&[0x40, 0, 64, proto, 0, 0]);
-    p.extend_from_slice(&src);
-    p.extend_from_slice(&dst);
-    let c = checksum(&p[..20]);
-    p[10..12].copy_from_slice(&c.to_be_bytes());
-    p.extend_from_slice(payload);
-    p
-}
-
-fn udp(sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
-    let mut u = Vec::with_capacity(8 + payload.len());
-    u.extend_from_slice(&sport.to_be_bytes());
-    u.extend_from_slice(&dport.to_be_bytes());
-    u.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-    u.extend_from_slice(&[0, 0]); // checksum opcional no IPv4
-    u.extend_from_slice(payload);
-    u
-}
-
-fn send(i: &mut Iface, frame: &[u8]) {
-    if i.drv.send(frame).is_ok() {
-        i.tx += 1;
-    }
-}
-
-fn arp_packet(op: u16, sha: [u8; 6], spa: [u8; 4], tha: [u8; 6], tpa: [u8; 4]) -> Vec<u8> {
-    let mut a = Vec::with_capacity(28);
-    a.extend_from_slice(&[0, 1, 0x08, 0x00, 6, 4]);
-    a.extend_from_slice(&op.to_be_bytes());
-    a.extend_from_slice(&sha);
-    a.extend_from_slice(&spa);
-    a.extend_from_slice(&tha);
-    a.extend_from_slice(&tpa);
-    a
-}
-
-fn same_subnet(i: &Iface, ip: [u8; 4]) -> bool {
-    (0..4).all(|k| ip[k] & i.mask[k] == i.ip[k] & i.mask[k])
-}
-
-// ---- DHCP --------------------------------------------------------------------------------
-
-fn start_dhcp(i: &mut Iface) {
-    let xid = 0x4E4D_0000 | (interrupts::ticks() as u32 & 0xFFFF) ^ u32::from_be_bytes([i.mac[2], i.mac[3], i.mac[4], i.mac[5]]);
-    i.dhcp = Dhcp::Discover { xid, sent: 0, tries: 0 };
-    i.ip = [0; 4];
-}
-
-fn dhcp_packet(i: &Iface, xid: u32, msg: u8, req: Option<([u8; 4], [u8; 4])>) -> Vec<u8> {
-    let mut d = alloc::vec![0u8; 240];
-    d[0] = 1; // BOOTREQUEST
-    d[1] = 1;
-    d[2] = 6;
-    d[4..8].copy_from_slice(&xid.to_be_bytes());
-    d[10] = 0x80; // flag broadcast: o servidor responde em broadcast (ainda não temos IP)
-    d[28..34].copy_from_slice(&i.mac);
-    d[236..240].copy_from_slice(&[99, 130, 83, 99]);
-    d.extend_from_slice(&[53, 1, msg]);
-    d.extend_from_slice(&[61, 7, 1]);
-    d.extend_from_slice(&i.mac);
-    if let Some((ip, server)) = req {
-        d.extend_from_slice(&[50, 4]);
-        d.extend_from_slice(&ip);
-        d.extend_from_slice(&[54, 4]);
-        d.extend_from_slice(&server);
-    }
-    d.extend_from_slice(&[12, 7]);
-    d.extend_from_slice(b"nemonos");
-    d.extend_from_slice(&[55, 3, 1, 3, 6, 255]);
-    d
-}
-
-fn dhcp_send(i: &mut Iface, xid: u32, msg: u8, req: Option<([u8; 4], [u8; 4])>) {
-    let payload = dhcp_packet(i, xid, msg, req);
-    let u = udp(68, 67, &payload);
-    let p = ipv4(i, [0; 4], [255; 4], 17, &u);
-    let f = eth(BROADCAST, i.mac, 0x0800, &p);
-    send(i, &f);
-}
-
-fn dhcp_timers(i: &mut Iface) {
-    // Em placa real o link leva alguns segundos para subir: espera sem gastar tentativas.
-    if matches!(i.dhcp, Dhcp::Discover { .. }) && !i.drv.link_up() {
-        return;
-    }
-    let now = interrupts::ticks();
-    let retry = 2 * interrupts::TICK_HZ;
-    match i.dhcp {
-        Dhcp::Discover { xid, sent, tries } if sent == 0 || now.wrapping_sub(sent) > retry => {
-            if tries >= 5 {
-                i.dhcp = Dhcp::Failed;
-                crate::serial_println!("[net] DHCP: sem resposta");
-                return;
-            }
-            dhcp_send(i, xid, 1, None);
-            i.dhcp = Dhcp::Discover { xid, sent: now.max(1), tries: tries + 1 };
-        }
-        Dhcp::Request { xid, sent, tries, offer, server } if now.wrapping_sub(sent) > retry => {
-            if tries >= 3 {
-                start_dhcp(i);
-                return;
-            }
-            dhcp_send(i, xid, 3, Some((offer, server)));
-            i.dhcp = Dhcp::Request { xid, sent: now.max(1), tries: tries + 1, offer, server };
-        }
-        _ => {}
-    }
-}
-
-fn dhcp_input(i: &mut Iface, d: &[u8]) {
-    if d.len() < 240 || d[0] != 2 || d[236..240] != [99, 130, 83, 99] {
-        return;
-    }
-    let xid = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-    let yiaddr = [d[16], d[17], d[18], d[19]];
-    let (mut msg, mut server, mut mask, mut router, mut dns) = (0u8, [0u8; 4], [255, 255, 255, 0], [0u8; 4], [0u8; 4]);
-    let mut k = 240;
-    while k < d.len() {
-        let opt = d[k];
-        if opt == 255 {
-            break;
-        }
-        if opt == 0 {
-            k += 1;
-            continue;
-        }
-        if k + 1 >= d.len() {
-            break;
-        }
-        let len = d[k + 1] as usize;
-        let v = &d[(k + 2).min(d.len())..(k + 2 + len).min(d.len())];
-        match (opt, v.len()) {
-            (53, 1..) => msg = v[0],
-            (54, 4..) => server.copy_from_slice(&v[..4]),
-            (1, 4..) => mask.copy_from_slice(&v[..4]),
-            (3, 4..) => router.copy_from_slice(&v[..4]),
-            (6, 4..) => dns.copy_from_slice(&v[..4]),
-            _ => {}
-        }
-        k += 2 + len;
-    }
-    match i.dhcp {
-        Dhcp::Discover { xid: x, .. } if x == xid && msg == 2 => {
-            let now = interrupts::ticks();
-            i.dhcp = Dhcp::Request { xid, sent: now.max(1), tries: 1, offer: yiaddr, server };
-            dhcp_send(i, xid, 3, Some((yiaddr, server)));
-        }
-        Dhcp::Request { xid: x, .. } if x == xid && msg == 5 => {
-            i.ip = yiaddr;
-            i.mask = mask;
-            i.gw = router;
-            i.dns = dns;
-            i.dhcp = Dhcp::Bound;
-            crate::serial_println!("[net] DHCP: IP {} gateway {}", fmt_ip(&i.ip), fmt_ip(&i.gw));
-            // anuncia o novo IP (ARP gratuito)
-            let a = arp_packet(1, i.mac, i.ip, [0; 6], i.ip);
-            let f = eth(BROADCAST, i.mac, 0x0806, &a);
-            send(i, &f);
-        }
-        Dhcp::Request { xid: x, .. } if x == xid && msg == 6 => start_dhcp(i),
-        _ => {}
-    }
-}
-
-// ---- Recepção ----------------------------------------------------------------------------
-
-fn input(i: &mut Iface, f: &[u8]) {
-    if f.len() < 14 {
-        return;
-    }
-    let ethertype = u16::from_be_bytes([f[12], f[13]]);
-    let src_mac = [f[6], f[7], f[8], f[9], f[10], f[11]];
-    let p = &f[14..];
-    match ethertype {
-        0x0806 if p.len() >= 28 => {
-            let op = u16::from_be_bytes([p[6], p[7]]);
-            let sha = [p[8], p[9], p[10], p[11], p[12], p[13]];
-            let spa = [p[14], p[15], p[16], p[17]];
-            let tpa = [p[24], p[25], p[26], p[27]];
-            if spa != [0; 4] {
-                if let Some(e) = i.arp.iter_mut().find(|e| e.0 == spa) {
-                    e.1 = sha;
-                } else if tpa == i.ip || op == 2 {
-                    if i.arp.len() >= 32 {
-                        i.arp.remove(0);
-                    }
-                    i.arp.push((spa, sha));
-                }
-            }
-            if op == 1 && i.ip != [0; 4] && tpa == i.ip {
-                let a = arp_packet(2, i.mac, i.ip, sha, spa);
-                let r = eth(sha, i.mac, 0x0806, &a);
-                send(i, &r);
-            }
-        }
-        0x0800 if p.len() >= 20 => {
-            let ihl = (p[0] & 0x0F) as usize * 4;
-            let total = (u16::from_be_bytes([p[2], p[3]]) as usize).min(p.len());
-            if p[0] >> 4 != 4 || ihl < 20 || total < ihl {
-                return;
-            }
-            let proto = p[9];
-            let src = [p[12], p[13], p[14], p[15]];
-            let dst = [p[16], p[17], p[18], p[19]];
-            let body = &p[ihl..total];
-            let for_me = dst == i.ip || dst == [255; 4] || i.ip == [0; 4];
-            if !for_me {
-                return;
-            }
-            match proto {
-                1 if body.len() >= 8 && i.ip != [0; 4] => {
-                    if body[0] == 8 {
-                        // pedido de eco (alguém pingando o NemonOS): responde
-                        let mut r = body.to_vec();
-                        r[0] = 0;
-                        r[2] = 0;
-                        r[3] = 0;
-                        let c = checksum(&r);
-                        r[2..4].copy_from_slice(&c.to_be_bytes());
-                        let ip = ipv4(i, i.ip, src, 1, &r);
-                        let fr = eth(src_mac, i.mac, 0x0800, &ip);
-                        send(i, &fr);
-                    } else if body[0] == 0 && body[4..6] == [0x4E, 0x4D] {
-                        let seq = u16::from_be_bytes([body[6], body[7]]);
-                        i.ping_reply = Some((seq, interrupts::ticks()));
-                    }
-                }
-                17 if body.len() >= 8 => {
-                    let dport = u16::from_be_bytes([body[2], body[3]]);
-                    if dport == 68 {
-                        dhcp_input(i, &body[8..]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Processa os quadros recebidos e os temporizadores. Chamado sempre pelo laço principal.
-pub fn poll() {
-    let Some(mut ifaces) = IFACES.try_lock() else { return };
-    let mut buf = [0u8; 2048];
-    for i in ifaces.iter_mut() {
-        for _ in 0..64 {
-            match i.drv.recv(&mut buf) {
-                None => break,
-                Some(0) => continue,
-                Some(n) => {
-                    i.rx += 1;
-                    input(i, &buf[..n]);
-                }
-            }
-        }
-        dhcp_timers(i);
-    }
-}
-
-/// Reinicia o DHCP na primeira placa.
+/// Pede um endereço por DHCP de novo.
 pub fn dhcp_restart() -> bool {
-    let mut ifaces = IFACES.lock();
-    match ifaces.first_mut() {
-        Some(i) => {
-            start_dhcp(i);
-            true
-        }
-        None => false,
-    }
-}
-
-fn resolve(target: [u8; 4], timeout_ms: u64) -> Result<[u8; 6], &'static str> {
-    let start = interrupts::ticks();
-    let mut last_req = 0u64;
-    loop {
-        {
-            let mut ifaces = IFACES.lock();
-            let i = ifaces.first_mut().ok_or("sem placa de rede")?;
-            let hop = if same_subnet(i, target) { target } else { i.gw };
-            if let Some(e) = i.arp.iter().find(|e| e.0 == hop) {
-                return Ok(e.1);
-            }
-            let now = interrupts::ticks();
-            if last_req == 0 || now - last_req > interrupts::TICK_HZ / 2 {
-                last_req = now.max(1);
-                let a = arp_packet(1, i.mac, i.ip, [0; 6], hop);
-                let f = eth(BROADCAST, i.mac, 0x0806, &a);
-                send(i, &f);
-            }
-        }
-        poll();
-        if interrupts::ticks() - start > timeout_ms * interrupts::TICK_HZ / 1000 {
-            return Err("sem resposta de ARP");
-        }
-        x86_64::instructions::interrupts::enable_and_hlt();
-    }
-}
-
-/// Envia um ping e espera a resposta. Devolve o tempo em ms.
-pub fn ping(target: [u8; 4], seq: u16) -> Result<u64, &'static str> {
-    {
-        let ifaces = IFACES.lock();
-        let i = ifaces.first().ok_or("sem placa de rede")?;
-        if i.dhcp != Dhcp::Bound {
-            return Err("ainda sem IP (DHCP)");
-        }
-    }
-    let mac = resolve(target, 1000)?;
-    let sent;
-    {
-        let mut ifaces = IFACES.lock();
-        let i = ifaces.first_mut().ok_or("sem placa de rede")?;
-        i.ping_reply = None;
-        let mut icmp = alloc::vec![8u8, 0, 0, 0, 0x4E, 0x4D];
-        icmp.extend_from_slice(&seq.to_be_bytes());
-        icmp.extend_from_slice(b"NemonOS ping 0123456789abcdef");
-        let c = checksum(&icmp);
-        icmp[2..4].copy_from_slice(&c.to_be_bytes());
-        let ip = ipv4(i, i.ip, target, 1, &icmp);
-        let f = eth(mac, i.mac, 0x0800, &ip);
-        sent = interrupts::ticks();
-        send(i, &f);
-    }
-    loop {
-        poll();
-        if let Some(i) = IFACES.lock().first() {
-            if let Some((s, t)) = i.ping_reply {
-                if s == seq {
-                    return Ok((t - sent) * 1000 / interrupts::TICK_HZ);
-                }
-            }
-        }
-        if interrupts::ticks() - sent > interrupts::TICK_HZ * 2 {
-            return Err("tempo esgotado");
-        }
-        x86_64::instructions::interrupts::enable_and_hlt();
-    }
+    let Some(n) = net() else { return false };
+    n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).reset();
+    poll();
+    true
 }
 
 /// Gateway atual (para `ping` sem argumento).
 pub fn gateway() -> Option<[u8; 4]> {
-    let ifaces = IFACES.lock();
-    let i = ifaces.first()?;
-    (i.dhcp == Dhcp::Bound && i.gw != [0; 4]).then_some(i.gw)
+    net()?.gateway
+}
+
+/// Comando `ping` do Terminal: envia um eco e espera a resposta. Devolve o tempo em ms.
+pub fn ping(ip: [u8; 4], seq: u16) -> Result<u64, &'static str> {
+    if !is_up() {
+        return Err("ainda sem IP (DHCP)");
+    }
+    let h = icmp_open().ok_or("sem placa de rede")?;
+    let mut pkt = vec![8u8, 0, 0, 0, 0x4E, 0x4D];
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(b"NemonOS ping 0123456789abcdef");
+    let start = ms();
+    let result = match icmp_send(h, &pkt, ip) {
+        Err(_) => Err("não foi possível enviar"),
+        Ok(_) => loop {
+            poll();
+            let mut buf = [0u8; 128];
+            if let Some((n, from)) = icmp_recv(h, &mut buf) {
+                if n >= 8 && buf[0] == 0 && from == ip && buf[6..8] == seq.to_be_bytes() {
+                    break Ok(ms() - start);
+                }
+            }
+            if ms() - start > 2000 {
+                break Err("tempo esgotado");
+            }
+            x86_64::instructions::interrupts::enable_and_hlt();
+        },
+    };
+    release(h);
+    result
+}
+
+/// Endereço IP desta máquina (depois do DHCP).
+pub fn our_ip() -> Option<[u8; 4]> {
+    net()?.ip.map(|(a, _)| a)
+}
+
+/// Dá para mandar pacotes para fora?
+pub fn is_up() -> bool {
+    our_ip().is_some()
+}
+
+fn ep(ip: [u8; 4], port: u16) -> IpEndpoint {
+    IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(ip)), port)
+}
+
+fn ip4(a: IpAddress) -> [u8; 4] {
+    match a {
+        IpAddress::Ipv4(v) => v.octets(),
+    }
+}
+
+// ---- TCP -----------------------------------------------------------------------------
+
+pub type Handle = SocketHandle;
+
+fn new_tcp() -> tcp::Socket<'static> {
+    let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; TCP_BUF]), tcp::SocketBuffer::new(vec![0; TCP_BUF]));
+    s.set_nagle_enabled(false);
+    s
+}
+
+/// Começa uma conexão TCP para fora. A conexão termina em segundo plano (`tcp_status`).
+pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: u16) -> Result<Handle, i64> {
+    let n = net().ok_or(101)?; // ENETUNREACH
+    if n.ip.is_none() {
+        return Err(101);
+    }
+    let mut s = new_tcp();
+    s.connect(n.iface.context(), ep(ip, port), local_port).map_err(|_| 22)?;
+    let h = n.sockets.add(s);
+    poll();
+    Ok(h)
+}
+
+/// Socket TCP esperando conexões de fora na porta.
+pub fn tcp_listen(port: u16) -> Option<Handle> {
+    let n = net()?;
+    let mut s = new_tcp();
+    s.listen(IpListenEndpoint { addr: None, port }).ok()?;
+    Some(n.sockets.add(s))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TcpStatus {
+    pub state: tcp::State,
+    pub can_send: bool,
+    pub can_recv: bool,
+    pub may_send: bool,
+    pub may_recv: bool,
+    pub recv_queue: usize,
+}
+
+pub fn tcp_status(h: Handle) -> TcpStatus {
+    let Some(n) = net() else {
+        return TcpStatus { state: tcp::State::Closed, can_send: false, can_recv: false, may_send: false, may_recv: false, recv_queue: 0 };
+    };
+    let s = n.sockets.get::<tcp::Socket>(h);
+    TcpStatus { state: s.state(), can_send: s.can_send(), can_recv: s.can_recv(), may_send: s.may_send(), may_recv: s.may_recv(), recv_queue: s.recv_queue() }
+}
+
+pub fn tcp_endpoints(h: Handle) -> (Option<([u8; 4], u16)>, Option<([u8; 4], u16)>) {
+    let Some(n) = net() else { return (None, None) };
+    let s = n.sockets.get::<tcp::Socket>(h);
+    let f = |e: Option<IpEndpoint>| e.map(|e| (ip4(e.addr), e.port));
+    (f(s.local_endpoint()), f(s.remote_endpoint()))
+}
+
+/// Envia o que couber no buffer do TCP.
+pub fn tcp_send(h: Handle, data: &[u8]) -> usize {
+    let Some(n) = net() else { return 0 };
+    let r = n.sockets.get_mut::<tcp::Socket>(h).send_slice(data).unwrap_or(0);
+    poll();
+    r
+}
+
+pub fn tcp_recv(h: Handle, buf: &mut [u8], peek: bool) -> usize {
+    let Some(n) = net() else { return 0 };
+    let s = n.sockets.get_mut::<tcp::Socket>(h);
+    let r = if peek { s.peek_slice(buf).unwrap_or(0) } else { s.recv_slice(buf).unwrap_or(0) };
+    if !peek {
+        poll(); // a janela abriu: avisa o outro lado
+    }
+    r
+}
+
+/// shutdown(SHUT_WR): manda FIN.
+pub fn tcp_shutdown_write(h: Handle) {
+    if let Some(n) = net() {
+        n.sockets.get_mut::<tcp::Socket>(h).close();
+    }
+}
+
+/// O programa fechou o socket: fecha com calma (FIN) e libera depois.
+pub fn tcp_release(h: Handle) {
+    let Some(n) = net() else { return };
+    let s = n.sockets.get_mut::<tcp::Socket>(h);
+    if s.state() == tcp::State::Listen {
+        n.sockets.remove(h);
+        return;
+    }
+    s.close();
+    n.closing.push((h, ms() + 60_000));
+}
+
+// ---- UDP -----------------------------------------------------------------------------
+
+pub fn udp_open(port: u16) -> Option<Handle> {
+    let n = net()?;
+    let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PACKETS], vec![0; UDP_BUF]);
+    let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PACKETS], vec![0; UDP_BUF]);
+    let mut s = udp::Socket::new(rx, tx);
+    s.bind(port).ok()?;
+    Some(n.sockets.add(s))
+}
+
+pub fn udp_send(h: Handle, data: &[u8], ip: [u8; 4], port: u16) -> Result<usize, i64> {
+    let n = net().ok_or(101)?;
+    let s = n.sockets.get_mut::<udp::Socket>(h);
+    match s.send_slice(data, ep(ip, port)) {
+        Ok(()) => {
+            poll();
+            Ok(data.len())
+        }
+        Err(udp::SendError::BufferFull) => Err(11), // EAGAIN
+        Err(_) => Err(101),
+    }
+}
+
+pub fn udp_can_recv(h: Handle) -> bool {
+    net().is_some_and(|n| n.sockets.get::<udp::Socket>(h).can_recv())
+}
+
+/// Próximo datagrama: (bytes copiados, tamanho real, origem).
+pub fn udp_recv(h: Handle, buf: &mut [u8]) -> Option<(usize, usize, [u8; 4], u16)> {
+    let n = net()?;
+    let s = n.sockets.get_mut::<udp::Socket>(h);
+    let (data, meta) = s.recv().ok()?;
+    let k = data.len().min(buf.len());
+    buf[..k].copy_from_slice(&data[..k]);
+    Some((k, data.len(), ip4(meta.endpoint.addr), meta.endpoint.port))
+}
+
+// ---- ICMP (ping) ---------------------------------------------------------------------
+
+pub fn icmp_open() -> Option<Handle> {
+    let n = net()?;
+    let rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 32], vec![0; 16 * 1024]);
+    let tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 32], vec![0; 16 * 1024]);
+    Some(n.sockets.add(icmp::Socket::new(rx, tx)))
+}
+
+/// Envia um pacote ICMP pronto (cabeçalho + dados). O socket passa a receber as
+/// respostas com o mesmo identificador.
+pub fn icmp_send(h: Handle, data: &[u8], ip: [u8; 4]) -> Result<usize, i64> {
+    let n = net().ok_or(101)?;
+    if n.ip.is_none() {
+        return Err(101);
+    }
+    let s = n.sockets.get_mut::<icmp::Socket>(h);
+    if !s.is_open() && data.len() >= 8 {
+        let ident = u16::from_be_bytes([data[4], data[5]]);
+        let _ = s.bind(icmp::Endpoint::Ident(ident));
+    }
+    s.send_slice(data, IpAddress::Ipv4(Ipv4Address::from(ip))).map_err(|_| 11)?;
+    poll();
+    Ok(data.len())
+}
+
+pub fn icmp_can_recv(h: Handle) -> bool {
+    net().is_some_and(|n| n.sockets.get::<icmp::Socket>(h).can_recv())
+}
+
+pub fn icmp_recv(h: Handle, buf: &mut [u8]) -> Option<(usize, [u8; 4])> {
+    let n = net()?;
+    let (k, from) = n.sockets.get_mut::<icmp::Socket>(h).recv_slice(buf).ok()?;
+    Some((k, ip4(from)))
+}
+
+/// UDP/ICMP fechado pelo programa.
+pub fn release(h: Handle) {
+    if let Some(n) = net() {
+        n.sockets.remove(h);
+    }
 }

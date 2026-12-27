@@ -29,8 +29,8 @@ const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
 
-const N_RX: usize = 32;
-const N_TX: usize = 16;
+const N_RX: usize = 64;
+const N_TX: usize = 64;
 const BUF: usize = 2048;
 
 /// IDs conhecidos (Intel). Os "PCH" (I217/I218/I219) são marcados como experimentais.
@@ -228,6 +228,12 @@ impl NetDriver for E1000 {
     }
     fn link_up(&self) -> bool {
         self.regs.r32(STATUS) & 0x2 != 0
+    }
+    fn tx_ready(&self) -> bool {
+        self.tx_ring.read::<u8>(self.tx_cur * 16 + 12) & 1 != 0
+    }
+    fn burst(&self) -> usize {
+        N_TX / 2
     }
     fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         if frame.len() > 1514 {

@@ -3,11 +3,12 @@
 //!   direto na RAM e precisam do endereço FÍSICO);
 //! - mapeamento de MMIO (registradores das placas) sem cache.
 //!
+//! Os quadros vêm do mesmo alocador dos programas Linux (`memory.rs`).
+//!
 //! Nada aqui entra em pânico: se faltar memória ou o mapeamento falhar, a função devolve
 //! `None` e o driver simplesmente não é ativado.
 
-use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::memory::{alloc_contiguous as alloc_phys, phys_offset};
 use spin::Mutex;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
@@ -15,68 +16,8 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
-
-const MAX_RANGES: usize = 32;
-const LOW_LIMIT: u64 = 0x10_0000; // abaixo de 1 MiB fica a BIOS etc.
-const HIGH_LIMIT: u64 = 0x1_0000_0000; // 4 GiB: muitas placas só endereçam 32 bits
-
-struct Ranges {
-    r: [(u64, u64); MAX_RANGES],
-    n: usize,
-}
-
-static FREE: Mutex<Ranges> = Mutex::new(Ranges { r: [(0, 0); MAX_RANGES], n: 0 });
-
 /// Próximo endereço virtual livre para MMIO (0 = ainda não escolhido).
 static MMIO_NEXT: Mutex<(u64, u64)> = Mutex::new((0, 0));
-
-pub fn init(phys_offset: u64, regions: &MemoryRegions) {
-    PHYS_OFFSET.store(phys_offset, Ordering::Relaxed);
-    let mut free = FREE.lock();
-    free.n = 0;
-    let mut total = 0;
-    for reg in regions.iter() {
-        if reg.kind != MemoryRegionKind::Usable {
-            continue;
-        }
-        let start = align_up(reg.start.max(LOW_LIMIT), 4096);
-        let end = reg.end.min(HIGH_LIMIT) & !0xFFF;
-        if end <= start || free.n == MAX_RANGES {
-            continue;
-        }
-        let i = free.n;
-        free.r[i] = (start, end);
-        free.n += 1;
-        total += end - start;
-    }
-    crate::serial_println!("[mem] {} KiB livres para DMA (<4 GiB)", total / 1024);
-}
-
-fn align_up(v: u64, a: u64) -> u64 {
-    (v + a - 1) & !(a - 1)
-}
-
-pub fn phys_offset() -> u64 {
-    PHYS_OFFSET.load(Ordering::Relaxed)
-}
-
-/// Reserva `size` bytes físicos contíguos alinhados a `align` (potência de 2, >= 4096).
-fn alloc_phys(size: u64, align: u64) -> Option<u64> {
-    let align = align.max(4096);
-    let size = align_up(size.max(1), 4096);
-    let mut free = FREE.lock();
-    for i in 0..free.n {
-        let (s, e) = free.r[i];
-        let a = align_up(s, align);
-        if a + size <= e {
-            // o pedaço antes do alinhamento é perdido (só acontece com alinhamentos grandes)
-            free.r[i].0 = a + size;
-            return Some(a);
-        }
-    }
-    None
-}
 
 /// Memória para DMA: endereço virtual (para o kernel) + físico (para a placa). Zerada.
 #[derive(Clone, Copy)]
@@ -198,26 +139,52 @@ impl Mmio {
     }
 }
 
+/// Tempo passado, com ou sem interrupções. Nas syscalls do Linux elas ficam desligadas e o
+/// contador do timer não anda: aí conta os ciclos da CPU (supondo no máximo ~5 GHz, ou
+/// seja, a espera pode ser um pouco mais longa, mas nunca infinita).
+struct Timeout {
+    tick: u64,
+    ticks: u64,
+    tsc: u64,
+    cycles: u64,
+}
+
+impl Timeout {
+    fn new(ms: u64) -> Self {
+        Self {
+            tick: crate::interrupts::ticks(),
+            ticks: ms * crate::interrupts::TICK_HZ / 1000 + 1,
+            tsc: unsafe { core::arch::x86_64::_rdtsc() },
+            cycles: (ms + 1) * 5_000_000,
+        }
+    }
+    fn expired(&self) -> bool {
+        if x86_64::instructions::interrupts::are_enabled() {
+            crate::interrupts::ticks().wrapping_sub(self.tick) > self.ticks
+        } else {
+            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.tsc) > self.cycles
+        }
+    }
+}
+
 /// Espera ativa com limite de tempo (ms). Devolve true se `cond` ficou verdadeira.
 pub fn wait_until(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let start = crate::interrupts::ticks();
-    let limit = ms * crate::interrupts::TICK_HZ / 1000 + 1;
+    let t = Timeout::new(ms);
     loop {
         if cond() {
             return true;
         }
-        if crate::interrupts::ticks().wrapping_sub(start) > limit {
+        if t.expired() {
             return cond();
         }
         core::hint::spin_loop();
     }
 }
 
-/// Pausa curta (ms) sem depender de interrupções estarem ligadas... mas usando o PIT.
+/// Pausa curta (ms).
 pub fn sleep_ms(ms: u64) {
-    let start = crate::interrupts::ticks();
-    let limit = ms * crate::interrupts::TICK_HZ / 1000 + 1;
-    while crate::interrupts::ticks().wrapping_sub(start) < limit {
+    let t = Timeout::new(ms);
+    while !t.expired() {
         core::hint::spin_loop();
     }
 }

@@ -39,13 +39,14 @@ fn main() {
     let data_disk = Path::new(DATA_DISK);
     ensure_data_disk(data_disk);
 
-    let mut extra: Vec<String> = vec![
-        // placa de rede Intel e1000 com a rede "user" do QEMU (DHCP e internet via NAT)
-        "-netdev".into(),
-        "user,id=net0".into(),
-        "-device".into(),
-        "e1000,netdev=net0".into(),
-    ];
+    let mut extra: Vec<String> = Vec::new();
+    // cargo run -p os -- --tela-cheia
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--tela-cheia" | "--fullscreen" => extra.push("-full-screen".into()),
+            other => eprintln!("opção ignorada: {other} (use --tela-cheia)"),
+        }
+    }
     match audio_backend() {
         Some(b) => {
             println!("[runner] som: Intel HDA via {b} (NEMONOS_AUDIO=none para desligar)");
@@ -63,10 +64,13 @@ fn main() {
 
     let status = Command::new("qemu-system-x86_64")
         .args([
+            "-cpu",
+            "max",
+            // placa com o BGA, que o kernel usa para trocar a resolução (até 2560x1440)
             "-vga",
             "std",
             "-m",
-            "256M",
+            "512M",
             // relógio do NemonOS = hora local do seu computador
             "-rtc",
             "base=localtime",
@@ -76,6 +80,10 @@ fn main() {
             "accel=kvm:tcg,vmport=on",
             "-serial",
             "stdio",
+            // placa de rede e1000 com a rede "user" do QEMU (DHCP, DNS e saída para a
+            // internet pelo computador; sem precisar de root)
+            "-nic",
+            "user,model=e1000",
             "-drive",
             &format!("format=raw,file={bios_img},if=ide,index=0,media=disk"),
             "-drive",

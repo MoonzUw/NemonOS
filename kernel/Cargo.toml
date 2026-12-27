@@ -9,6 +9,7 @@ x86_64 = { version = "0.15", default-features = false, features = ["instructions
 pic8259 = "0.11"
 spin = "0.9"
 linked_list_allocator = "0.10"
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "auto-icmp-echo-reply"] }
 
 [build-dependencies]
 cc = "1"

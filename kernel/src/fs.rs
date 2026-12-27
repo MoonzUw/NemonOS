@@ -44,8 +44,12 @@ impl RamFs {
     }
 
     pub fn write(&mut self, name: &str, data: &str) -> Result<usize, &'static str> {
+        self.write_bytes(name, data.as_bytes())
+    }
+
+    pub fn write_bytes(&mut self, name: &str, data: &[u8]) -> Result<usize, &'static str> {
         self.check(name, data.len())?;
-        self.files.insert(String::from(name), data.as_bytes().to_vec());
+        self.files.insert(String::from(name), data.to_vec());
         Ok(data.len())
     }
 
@@ -86,6 +90,16 @@ pub fn append(name: &str, data: &str) -> Result<usize, &'static str> {
     RAMFS.lock().append(name, data)
 }
 
+/// Grava bytes quaisquer (usado pelos programas Linux via /home).
+pub fn write_bytes(name: &str, data: &[u8]) -> Result<usize, &'static str> {
+    RAMFS.lock().write_bytes(name, data)
+}
+
+/// Cópia do conteúdo de um arquivo.
+pub fn read_bytes(name: &str) -> Option<Vec<u8>> {
+    RAMFS.lock().read(name).map(|d| d.to_vec())
+}
+
 pub fn list() -> Vec<(String, usize)> {
     RAMFS.lock().list()
 }
@@ -117,6 +131,7 @@ const FS_DATA_START_LBA: u32 = 73;
 const FS_MAX_FILES: usize = 16;
 const FS_MAX_SECTORS_PER_FILE: u32 = 4;
 const FS_MAX_FILE_BYTES: usize = (FS_MAX_SECTORS_PER_FILE as usize) * 512;
+pub const MAX_FILE_BYTES: usize = FS_MAX_FILE_BYTES;
 const FS_NAME_MAX: usize = 32;
 
 pub fn save_to_disk() -> Result<usize, &'static str> {

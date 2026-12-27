@@ -100,6 +100,13 @@ impl NetDriver for Rtl8139 {
         // MSR bit 2 = LINKB (0 = link OK)
         inb(self.io + 0x58) & 0x04 == 0
     }
+    fn tx_ready(&self) -> bool {
+        let v = inl(self.io + 0x10 + (self.tx_cur as u16) * 4);
+        v & (1 << 13) != 0 || v == 0
+    }
+    fn burst(&self) -> usize {
+        4 // 4 slots de envio e só 8 KiB de recepção
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
         if frame.len() > 1514 {
             return Err("quadro grande demais");
