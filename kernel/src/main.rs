@@ -18,6 +18,7 @@ mod memory;
 mod net;
 mod rtc;
 mod serial;
+mod video;
 
 use alloc::format;
 use alloc::string::String;
@@ -107,7 +108,7 @@ impl App {
             App::Terminal => (720, 440),
             App::Files => (680, 420),
             App::Notes => (600, 420),
-            App::About => (460, 490),
+            App::About => (460, 526),
             App::Setup => (540, 380),
             // 640x480 de jogo (4:3) + borda e barra de título
             App::Doom => (642, TITLE_H + 481),
@@ -206,6 +207,11 @@ struct Os {
     setup_status: String,
 
     clock: rtc::DateTime,
+
+    /// A placa de vídeo deixa trocar a resolução?
+    can_switch: bool,
+    /// Resolução pedida pelo usuário (índice em `video::MODES`), aplicada no laço principal.
+    want_mode: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +426,12 @@ impl Os {
         let c = content_rect(r);
         Rect::new(c.x + c.w - 150, c.y + c.h - 54, 130, 36)
     }
+    /// Botões de resolução do app Sobre.
+    fn mode_button_rect(&self, r: Rect, i: usize) -> Rect {
+        let c = content_rect(r);
+        let w = (c.w - 48 - 16) / 3;
+        Rect::new(c.x + 24 + i as i32 * (w + 8), c.y + 438, w, 32)
+    }
     fn files_row_rect(&self, r: Rect, i: usize) -> Rect {
         let c = content_rect(r);
         Rect::new(c.x + 8, c.y + 40 + i as i32 * 30, c.w * 45 / 100 - 8, 28)
@@ -463,6 +475,8 @@ impl Os {
             setup_step: 0,
             setup_status: String::from("Pronto para instalar no disco ATA (primary slave)."),
             clock: rtc::now(),
+            can_switch: false,
+            want_mode: None,
         };
         os.log(format!("NemonOS {} - kernel Rust x86_64", VERSION), T_INFO);
         os.log(String::from("Digite 'help' para ver os comandos."), MUTED);
@@ -502,6 +516,12 @@ impl Os {
             return;
         }
         let (mut ww, mut wh) = app.size();
+        if matches!(app, App::Terminal | App::Files | App::Notes) {
+            // 100% em 720 linhas, 125% em 1080, 150% em 1440
+            let pct = 100 + (self.h - 720).max(0) * 50 / 720;
+            ww = ww * pct / 100;
+            wh = wh * pct / 100;
+        }
         ww = ww.min(self.w - 40);
         wh = wh.min(self.h - TASKBAR_H - 40);
         let n = self.wins.len() as i32;
@@ -542,6 +562,34 @@ impl Os {
             None => {
                 win.saved = Some(win.rect);
                 win.rect = full;
+            }
+        }
+    }
+
+    /// Adapta o estado a uma nova resolução: nenhuma janela pode ficar fora da tela.
+    fn resize_screen(&mut self, w: i32, h: i32) {
+        let (old_w, old_h) = (self.w, self.h);
+        self.w = w;
+        self.h = h;
+        self.mouse_x = (self.mouse_x * w / old_w).clamp(0, w - 1);
+        self.mouse_y = (self.mouse_y * h / old_h).clamp(0, h - 1);
+        self.drag = None;
+        let area_h = h - TASKBAR_H;
+        let old_area_h = old_h - TASKBAR_H;
+        // mantém a janela na mesma posição relativa
+        let fit = |r: Rect| {
+            let (rw, rh) = (r.w.min(w), r.h.min(area_h));
+            let x = if old_w > r.w { r.x * (w - rw) / (old_w - r.w) } else { 0 };
+            let y = if old_area_h > r.h { r.y * (area_h - rh) / (old_area_h - r.h) } else { 0 };
+            Rect::new(x.clamp(0, w - rw), y.clamp(0, area_h - rh), rw, rh)
+        };
+        for win in &mut self.wins {
+            match win.saved {
+                Some(prev) => {
+                    win.saved = Some(fit(prev));
+                    win.rect = Rect::new(0, 0, w, area_h);
+                }
+                None => win.rect = fit(win.rect),
             }
         }
     }
@@ -638,7 +686,7 @@ impl Os {
             App::Terminal => self.draw_terminal(cv, c, focused),
             App::Files => self.draw_files(cv, r),
             App::Notes => self.draw_notes(cv, c, focused),
-            App::About => self.draw_about(cv, c),
+            App::About => self.draw_about(cv, r),
             App::Setup => self.draw_setup(cv, r),
             App::Doom => self.draw_doom(cv, c, focused),
         }
@@ -873,7 +921,8 @@ impl Os {
         }
     }
 
-    fn draw_about(&self, cv: &mut Canvas, c: Rect) {
+    fn draw_about(&self, cv: &mut Canvas, r: Rect) {
+        let c = content_rect(r);
         cv.fill(c, WIN_BG);
         let cx = c.x + c.w / 2;
         draw_logo(cv, cx - 32, c.y + 22, 64);
@@ -906,6 +955,16 @@ impl Os {
             let y = box_r.y + 10 + n as i32 * 26;
             cv.text(box_r.x + 14, y, k, MUTED);
             cv.text(box_r.x + 120, y, &ellipsize(val, box_r.w - 134), TEXT);
+        }
+
+        cv.text(c.x + 24, c.y + 420, if self.can_switch { "Resolução" } else { "Resolução fixa nesta placa de vídeo" }, MUTED);
+        if self.can_switch {
+            for (i, (name, w, h)) in video::MODES.iter().enumerate() {
+                let b = self.mode_button_rect(r, i);
+                let on = self.w == *w as i32 && self.h == *h as i32;
+                cv.round_rect(b, 8, if on { ACCENT } else { PANEL });
+                cv.text_bold(b.x + (b.w - text_w(name)) / 2, b.y + 8, name, if on { 0xffffff } else { TEXT });
+            }
         }
     }
 
@@ -1084,6 +1143,7 @@ impl Os {
                 self.log(String::from("Arquivos: ls  cat <arq>  touch <arq>  write <arq> <texto>  rm <arq>"), TEXT);
                 self.log(String::from("Disco:    save  load  install  diskread <lba>  hexdump <lba> [off]  diskwrite <lba> <txt>"), TEXT);
                 self.log(String::from("Sistema:  abrir <app>  data  teclado [abnt2|us]  info  echo  clear  reboot  desligar"), TEXT);
+                self.log(String::from("Tela:     resolucao [720p|1080p|2k]"), TEXT);
                 self.log(String::from("Linux:    programas  run <prog> [args]  (ou só o nome do programa; Ctrl+C interrompe)"), TEXT);
                 self.log(String::from("Apps:     terminal  arquivos  notas  doom  sobre  instalar"), MUTED);
             }
@@ -1109,6 +1169,16 @@ impl Os {
                 }
                 let cur = if interrupts::layout_is_abnt2() { "ABNT2" } else { "US" };
                 self.log(format!("teclado: {}", cur), T_OK);
+            }
+            "resolucao" | "resolução" | "tela" => {
+                let (arg, _) = split_first_arg(rest);
+                if arg.is_empty() {
+                    self.log(format!("tela: {}x{}", self.w, self.h), T_INFO);
+                } else if let Some(i) = video::parse_mode(&arg.to_ascii_lowercase()) {
+                    self.want_mode = Some(i);
+                } else {
+                    self.log(String::from("uso: resolucao [720p|1080p|2k]"), T_WARN);
+                }
             }
             "abrir" | "open" => {
                 let (arg, _) = split_first_arg(rest);
@@ -1572,7 +1642,7 @@ impl Os {
                 // autocompletar o nome do comando
                 const CMDS: &[&str] = &[
                     "help", "clear", "info", "echo", "reboot", "desligar", "data", "teclado", "abrir", "ls", "touch", "write",
-                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup", "programas", "run",
+                    "cat", "rm", "diskread", "hexdump", "diskwrite", "save", "load", "install", "setup", "programas", "run", "resolucao",
                 ];
                 let cur = self.term_line.trim_start();
                 if !cur.is_empty() && !cur.contains(' ') {
@@ -1697,6 +1767,9 @@ impl Os {
                         self.do_setup();
                     }
                 }
+                App::About if self.can_switch => {
+                    self.want_mode = (0..video::MODES.len()).find(|&m| self.mode_button_rect(r, m).contains(x, y));
+                }
                 App::Files => {
                     let count = fs::list().len();
                     let c = content_rect(r);
@@ -1799,17 +1872,24 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         None => serial_println!("[mem] bootloader nao mapeou a memoria fisica"),
     }
 
+    let phys_offset = boot_info.physical_memory_offset.into_option();
     let Some(framebuffer) = boot_info.framebuffer.as_mut() else {
         serial_println!("[NemonOS] bootloader nao forneceu framebuffer");
         halt_loop();
     };
     let info = framebuffer.info();
-    let fb = framebuffer.buffer_mut();
+    let mut video = video::Video::new(framebuffer.buffer_mut(), info, phys_offset);
+    if video.can_switch() {
+        if let Err(e) = video.set_mode(video::saved_mode()) {
+            serial_println!("[video] {}", e);
+        }
+    }
+    let info = video.info;
     serial_println!("[NemonOS] {} iniciando ({}x{}, {:?})", VERSION, info.width, info.height, info.pixel_format);
 
-    let mut wall = Canvas::new(info.width, info.height);
+    let mut wall = Canvas::with_capacity(info.width, info.height, video::MAX_PIXELS);
     gfx::render_wallpaper(&mut wall);
-    let mut cv = Canvas::new(info.width, info.height);
+    let mut cv = Canvas::with_capacity(info.width, info.height, video::MAX_PIXELS);
 
     interrupts::init();
     net::init();
@@ -1822,14 +1902,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     let mut os = Os::new(info.width as i32, info.height as i32);
+    os.can_switch = video.can_switch();
     if let Ok(t) = fs::cat("notas.txt") {
         os.note_text = t;
     }
 
     os.render(&mut cv, &wall);
-    cv.present(fb, &info);
+    cv.present(video.fb, &video.info);
     let mut cursor = (os.mouse_x, os.mouse_y);
-    gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+    gfx::draw_cursor(video.fb, &video.info, cursor.0, cursor.1);
     let mut last_sec_tick = interrupts::ticks();
 
     loop {
@@ -1848,6 +1929,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     cursor_moved |= m;
                 }
             }
+        }
+
+        if let Some(m) = os.want_mode.take() {
+            match video.set_mode(m) {
+                Ok(()) => {
+                    let (w, h) = (video.info.width, video.info.height);
+                    cv.resize(w, h);
+                    wall.resize(w, h);
+                    gfx::render_wallpaper(&mut wall);
+                    os.resize_screen(w as i32, h as i32);
+                    serial_println!("[video] {}x{}", w, h);
+                    match video::save_mode(m) {
+                        Ok(()) => os.log(format!("tela: {}x{}", w, h), T_OK),
+                        Err(e) => os.log(format!("tela: {}x{} (não salvo: {})", w, h, e), T_WARN),
+                    }
+                }
+                Err(e) => os.log(format!("erro: {}", e), T_ERR),
+            }
+            redraw = true;
         }
 
         // uma vez por segundo: relógio (e o "ligado há" do Sobre)
@@ -1879,39 +1979,39 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let mut start_doom = false;
         if redraw {
             os.render(&mut cv, &wall);
-            cv.present(fb, &info);
+            cv.present(video.fb, &video.info);
             cursor = (os.mouse_x, os.mouse_y);
-            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+            gfx::draw_cursor(video.fb, &video.info, cursor.0, cursor.1);
             // a tela "Carregando..." já está visível: pode começar a carregar de verdade
             start_doom = doom::is_loading() && os.doom_focus_content().is_some();
         } else if doom_frame {
             if let Some(c) = doom_rect {
                 if cursor_moved {
-                    cv.present_rect(fb, &info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
+                    cv.present_rect(video.fb, &video.info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
                 }
                 if let Some(fr) = doom::frame() {
                     cv.set_clip(c);
                     cv.blit_scaled(Os::doom_dest(c), fr, doom::W, doom::H);
                     cv.reset_clip();
-                    cv.present_rect(fb, &info, c);
-                    gfx::draw_cursor(fb, &info, os.mouse_x, os.mouse_y);
+                    cv.present_rect(video.fb, &video.info, c);
+                    gfx::draw_cursor(video.fb, &video.info, os.mouse_x, os.mouse_y);
                     cursor = (os.mouse_x, os.mouse_y);
                 }
             }
         } else if cursor_moved {
             // só o mouse andou: apaga o cursor antigo copiando a cena e desenha no lugar novo
-            cv.present_rect(fb, &info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
+            cv.present_rect(video.fb, &video.info, Rect::new(cursor.0, cursor.1, gfx::CURSOR_W, gfx::CURSOR_H));
             cursor = (os.mouse_x, os.mouse_y);
-            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+            gfx::draw_cursor(video.fb, &video.info, cursor.0, cursor.1);
         }
 
         if start_doom {
             doom::start(); // leva alguns segundos
             last_sec_tick = interrupts::ticks();
             os.render(&mut cv, &wall);
-            cv.present(fb, &info);
+            cv.present(video.fb, &video.info);
             cursor = (os.mouse_x, os.mouse_y);
-            gfx::draw_cursor(fb, &info, cursor.0, cursor.1);
+            gfx::draw_cursor(video.fb, &video.info, cursor.0, cursor.1);
         }
 
         if !got_event && !doom_on {

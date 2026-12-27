@@ -24,14 +24,24 @@ fn main() {
     let data_disk = Path::new(DATA_DISK);
     ensure_data_disk(data_disk);
 
+    // cargo run -p os -- --tela-cheia
+    let mut extra: Vec<&str> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--tela-cheia" | "--fullscreen" => extra.push("-full-screen"),
+            other => eprintln!("opção ignorada: {other} (use --tela-cheia)"),
+        }
+    }
+
     let status = Command::new("qemu-system-x86_64")
         .args([
             "-cpu",
             "max",
+            // placa com o BGA, que o kernel usa para trocar a resolução (até 2560x1440)
             "-vga",
             "std",
             "-m",
-            "256M",
+            "512M",
             // relógio do NemonOS = hora local do seu computador
             "-rtc",
             "base=localtime",
@@ -49,6 +59,7 @@ fn main() {
             "-drive",
             &format!("format=raw,file={},if=ide,index=1,media=disk", data_disk.display()),
         ])
+        .args(&extra)
         .status()
         .expect("Falha ao executar qemu-system-x86_64");
 

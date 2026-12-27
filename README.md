@@ -8,6 +8,7 @@ An experimental `x86_64` operating system kernel written in Rust (`no_std`) feat
 - **Flicker-free rendering**: the whole scene is composed in a RAM back buffer (with the procedural wallpaper cached) and copied to the framebuffer once per frame; the mouse cursor is drawn separately.
 - **Linux compatibility**: runs static Linux x86_64 programs (glibc, BusyBox) — see below.
 - **Apps**: Terminal, Files (browse/preview/delete, save/load from disk), Notes (text editor, `Ctrl+S` saves to disk), **Doom** (shareware, see below), About (system info) and Setup (installs NMONFS1).
+- **Resolution**: 1280x720, 1920x1080 (default) and 2560x1440, switchable at runtime from the About app or with `resolucao 720p|1080p|2k`; the choice is stored on the data disk. Needs a Bochs-VBE-compatible adapter (QEMU `-vga std`, Bochs, VirtualBox VBoxVGA); otherwise the bootloader's mode is kept.
 - **Input**: PS/2 keyboard (ABNT2 with dead keys for accents, or US) and PS/2 mouse; PIT timer at 1000 Hz.
 - **Font**: 8x16 bitmap font with lowercase and Latin-1 accents, generated from Terminus Font (SIL OFL 1.1, see `FONT-LICENSE.txt`).
 - **Storage**: ATA PIO LBA28 driver and the `NMONFS1` on-disk filesystem (up to 16 files, 2 KiB each), on a separate data disk (`nemonfs.img`, primary slave) so the boot image is never overwritten. Files are loaded automatically at boot.
@@ -78,7 +79,10 @@ Requires a nightly toolchain (pinned by `rust-toolchain.toml`, with `rust-src` a
 
 ```bash
 cargo run -p os
+cargo run -p os -- --tela-cheia   # full screen
 ```
+
+At 1920x1080 or above the QEMU window may not fit your monitor: use full screen (`Ctrl+Alt+F` toggles it).
 
 ## Status
 

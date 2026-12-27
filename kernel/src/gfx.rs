@@ -3,7 +3,6 @@
 //! pixel a pixel direto na tela, e dava para ver o desenho acontecendo (flicker).
 
 use crate::font_data;
-use alloc::vec;
 use alloc::vec::Vec;
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 
@@ -78,13 +77,18 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(w: usize, h: usize) -> Self {
-        Self {
-            w: w as i32,
-            h: h as i32,
-            px: vec![0; w * h],
-            clip: Rect::new(0, 0, w as i32, h as i32),
-        }
+    /// Canvas com espaço já reservado para `max_px` pixels, para `resize` não realocar.
+    pub fn with_capacity(w: usize, h: usize, max_px: usize) -> Self {
+        let mut cv = Self { w: 0, h: 0, px: Vec::with_capacity(max_px.max(w * h)), clip: Rect::new(0, 0, 0, 0) };
+        cv.resize(w, h);
+        cv
+    }
+
+    pub fn resize(&mut self, w: usize, h: usize) {
+        self.w = w as i32;
+        self.h = h as i32;
+        self.px.resize(w * h, 0);
+        self.reset_clip();
     }
 
     pub fn copy_from(&mut self, other: &Canvas) {
@@ -511,6 +515,9 @@ pub fn render_wallpaper(cv: &mut Canvas) {
     let c3x = ((w * 43) / 100) as i64;
     let c3y = ((h * 44) / 100) as i64;
 
+    // Os brilhos foram desenhados para 720 linhas; em telas maiores crescem na mesma proporção.
+    let unit = |d: i64| d * 720 / h as i64;
+
     for y in 0..h {
         let ty = ((y * 256) / h) as u64;
         for x in 0..w {
@@ -528,8 +535,8 @@ pub fn render_wallpaper(cv: &mut Canvas) {
                 b = b.saturating_sub((amt * 48) / 256);
             }
 
-            let dx1 = x as i64 - c1x;
-            let dy1 = y as i64 - c1y;
+            let dx1 = unit(x as i64 - c1x);
+            let dy1 = unit(y as i64 - c1y);
             let d1 = (dx1 * dx1 + dy1 * dy1) as u64;
             if d1 < 16000 {
                 let g1 = ((16000 - d1) * 85) / 16000;
@@ -550,8 +557,8 @@ pub fn render_wallpaper(cv: &mut Canvas) {
                 g = 252;
                 b = 255;
             }
-            let dx2 = x as i64 - c2x;
-            let dy2 = y as i64 - c2y;
+            let dx2 = unit(x as i64 - c2x);
+            let dy2 = unit(y as i64 - c2y);
             let d2 = (dx2 * dx2 + dy2 * dy2) as u64;
             if d2 < 5200 {
                 let g2 = ((5200 - d2) * 55) / 5200;
@@ -559,8 +566,8 @@ pub fn render_wallpaper(cv: &mut Canvas) {
                 g += g2;
                 b += g2;
             }
-            let dx3 = x as i64 - c3x;
-            let dy3 = y as i64 - c3y;
+            let dx3 = unit(x as i64 - c3x);
+            let dy3 = unit(y as i64 - c3y);
             let d3 = (dx3 * dx3 + dy3 * dy3) as u64;
             if d3 < 7500 {
                 let g3 = ((7500 - d3) * 48) / 7500;
