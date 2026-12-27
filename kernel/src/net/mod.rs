@@ -1,6 +1,8 @@
-//! Rede de verdade: driver da placa e1000 + pilha TCP/IP (smoltcp).
+//! Rede de verdade: drivers modulares + pilha TCP/IP (smoltcp).
 //!
-//! - No boot o kernel procura a placa no PCI e pede um endereço por DHCP (no QEMU com
+//! - Cada driver só implementa `NetDriver` (enviar/receber quadros, sem interrupções).
+//!   Para adicionar uma placa: crie o módulo e ponha a função `probe` em `PROBES`.
+//! - No boot o kernel usa a primeira placa de rede com driver e pede um endereço por DHCP (no QEMU com
 //!   `-nic user` vem 10.0.2.15, roteador 10.0.2.2, DNS 10.0.2.3).
 //! - `poll()` é chamado o tempo todo (laço do desktop, escalonador, timer em ring 3):
 //!   processa pacotes que chegaram, retransmissões e temporizadores do TCP.
@@ -8,9 +10,15 @@
 //!   que saem do computador. O loopback (127.0.0.1) continua sendo resolvido lá mesmo.
 
 mod e1000;
+mod rtl8139;
 
+use crate::pci;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
 use smoltcp::time::Instant;
@@ -20,8 +28,86 @@ const TCP_BUF: usize = 128 * 1024;
 const UDP_PACKETS: usize = 64;
 const UDP_BUF: usize = 64 * 1024;
 
+pub trait NetDriver: Send {
+    fn name(&self) -> &'static str;
+    fn mac(&self) -> [u8; 6];
+    fn link_up(&self) -> bool;
+    /// Há espaço na fila de envio agora?
+    fn tx_ready(&self) -> bool;
+    /// Quantos pacotes seguidos a placa aguenta receber.
+    fn burst(&self) -> usize;
+    fn send(&mut self, frame: &[u8]) -> Result<(), &'static str>;
+    /// `None` = nada para ler; `Some(0)` = quadro descartado; `Some(n)` = quadro em `out[..n]`.
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize>;
+}
+
+type Probe = fn(&pci::Device) -> Result<Option<Box<dyn NetDriver>>, &'static str>;
+const PROBES: &[Probe] = &[e1000::probe, rtl8139::probe];
+
+/// Liga um `NetDriver` à pilha smoltcp.
+struct Phy {
+    drv: Box<dyn NetDriver>,
+    rx_packets: u64,
+    tx_packets: u64,
+}
+
+struct RxTok(Vec<u8>);
+struct TxTok<'a>(&'a mut Phy);
+
+impl phy::RxToken for RxTok {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl phy::TxToken for TxTok<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = [0u8; 1536];
+        let frame = &mut buf[..len];
+        let r = f(frame);
+        if self.0.drv.send(frame).is_ok() {
+            self.0.tx_packets += 1;
+        }
+        r
+    }
+}
+
+impl phy::Device for Phy {
+    type RxToken<'a> = RxTok;
+    type TxToken<'a> = TxTok<'a>;
+
+    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
+        if !self.drv.tx_ready() {
+            return None;
+        }
+        let mut buf = [0u8; 2048];
+        loop {
+            match self.drv.recv(&mut buf)? {
+                0 => continue,
+                n => {
+                    self.rx_packets += 1;
+                    return Some((RxTok(buf[..n].to_vec()), TxTok(self)));
+                }
+            }
+        }
+    }
+
+    fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
+        if self.drv.tx_ready() { Some(TxTok(self)) } else { None }
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut c = DeviceCapabilities::default();
+        c.max_transmission_unit = 1514;
+        c.max_burst_size = Some(self.drv.burst());
+        c.medium = Medium::Ethernet;
+        c
+    }
+}
+
 struct Net {
-    dev: e1000::E1000,
+    dev: Phy,
+    pci: String,
     iface: Interface,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
@@ -33,6 +119,8 @@ struct Net {
 }
 
 static mut NET: Option<Net> = None;
+/// Placas de rede que não estão em uso (sem driver, com erro ou extras), para o `net`.
+static OTHERS: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 
 #[allow(static_mut_refs)]
 fn net() -> Option<&'static mut Net> {
@@ -47,31 +135,47 @@ fn ms() -> u64 {
     crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ
 }
 
-/// Procura a placa e começa o DHCP. Sem placa, a rede fica só no loopback.
-pub fn init() {
-    let Some(mut dev) = e1000::E1000::init() else {
-        crate::serial_println!("[net] nenhuma placa e1000 encontrada (só loopback)");
+/// Escolhe a placa e começa o DHCP. Sem placa, a rede fica só no loopback.
+pub fn init(devices: &[pci::Device]) {
+    let mut chosen: Option<(Box<dyn NetDriver>, String)> = None;
+    let mut others = Vec::new();
+    for d in devices.iter().filter(|d| d.class == 0x02) {
+        let id = format!("{:04x}:{:04x} {} ({})", d.vendor, d.device, pci::vendor_name(d.vendor), d.location());
+        if chosen.is_some() {
+            others.push(format!("{}: não usada (já há uma placa ativa)", id));
+            continue;
+        }
+        let mut result = Ok(None);
+        for probe in PROBES {
+            result = probe(d);
+            if !matches!(result, Ok(None)) {
+                break;
+            }
+        }
+        match result {
+            Ok(Some(drv)) => chosen = Some((drv, d.location())),
+            Ok(None) => others.push(format!("{}: sem driver", id)),
+            Err(e) => {
+                crate::serial_println!("[net] {}: {}", id, e);
+                others.push(format!("{}: erro: {}", id, e));
+            }
+        }
+    }
+    *OTHERS.lock() = others;
+    let Some((drv, pci)) = chosen else {
+        crate::serial_println!("[net] nenhuma placa de rede com driver (só loopback)");
         return;
     };
-    let mac = dev.mac;
-    crate::serial_println!(
-        "[net] e1000 (8086:{:04x}) MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link {}",
-        dev.model,
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5],
-        if dev.link_up() { "ok" } else { "desligado" }
-    );
+    let mac = drv.mac();
+    crate::serial_println!("[net] {} em {} MAC {}, link {}", drv.name(), pci, fmt_mac(&mac), if drv.link_up() { "ok" } else { "desligado" });
+    let mut dev = Phy { drv, rx_packets: 0, tx_packets: 0 };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = unsafe { core::arch::x86_64::_rdtsc() };
     let iface = Interface::new(cfg, &mut dev, now());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     unsafe {
-        NET = Some(Net { dev, iface, sockets, dhcp, ip: None, gateway: None, dns: Vec::new(), closing: Vec::new() });
+        NET = Some(Net { dev, pci, iface, sockets, dhcp, ip: None, gateway: None, dns: Vec::new(), closing: Vec::new() });
     }
 }
 
@@ -134,7 +238,103 @@ pub struct Info {
 
 pub fn info() -> Option<Info> {
     let n = net()?;
-    Some(Info { mac: n.dev.mac, ip: n.ip, gateway: n.gateway, dns: n.dns.clone(), link: n.dev.link_up(), rx: n.dev.rx_packets, tx: n.dev.tx_packets })
+    Some(Info { mac: n.dev.drv.mac(), ip: n.ip, gateway: n.gateway, dns: n.dns.clone(), link: n.dev.drv.link_up(), rx: n.dev.rx_packets, tx: n.dev.tx_packets })
+}
+
+pub fn has_device() -> bool {
+    net().is_some()
+}
+
+pub fn fmt_mac(m: &[u8; 6]) -> String {
+    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+}
+
+pub fn fmt_ip(ip: &[u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    s.parse::<Ipv4Address>().ok().map(|a| a.octets())
+}
+
+/// Resumo curto para o "Sobre".
+pub fn summary() -> String {
+    match net() {
+        None => String::from("sem placa (só loopback)"),
+        Some(n) => match n.ip {
+            Some((ip, _)) => format!("{} - {}", fmt_ip(&ip), n.dev.drv.name()),
+            None => format!("sem IP - {}", n.dev.drv.name()),
+        },
+    }
+}
+
+/// Linhas para o comando `net`.
+pub fn status() -> Vec<String> {
+    let mut out = Vec::new();
+    match net() {
+        None => out.push(String::from("Nenhuma placa de rede com driver (só loopback).")),
+        Some(n) => {
+            let d = &n.dev;
+            out.push(format!("eth0: {} (PCI {})", d.drv.name(), n.pci));
+            out.push(format!("  MAC {}   link {}", fmt_mac(&d.drv.mac()), if d.drv.link_up() { "conectado" } else { "desconectado" }));
+            match n.ip {
+                None => out.push(String::from("  DHCP: procurando servidor")),
+                Some((ip, plen)) => {
+                    let gw = n.gateway.map_or(String::from("nenhum"), |g| fmt_ip(&g));
+                    let dns: Vec<String> = n.dns.iter().map(fmt_ip).collect();
+                    out.push(format!("  IP {}/{}  gateway {}  DNS {}", fmt_ip(&ip), plen, gw, dns.join(" ")));
+                }
+            }
+            out.push(format!("  pacotes: {} recebidos, {} enviados", d.rx_packets, d.tx_packets));
+        }
+    }
+    for o in OTHERS.lock().iter() {
+        out.push(format!("  outra placa: {}", o));
+    }
+    out
+}
+
+/// Pede um endereço por DHCP de novo.
+pub fn dhcp_restart() -> bool {
+    let Some(n) = net() else { return false };
+    n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).reset();
+    poll();
+    true
+}
+
+/// Gateway atual (para `ping` sem argumento).
+pub fn gateway() -> Option<[u8; 4]> {
+    net()?.gateway
+}
+
+/// Comando `ping` do Terminal: envia um eco e espera a resposta. Devolve o tempo em ms.
+pub fn ping(ip: [u8; 4], seq: u16) -> Result<u64, &'static str> {
+    if !is_up() {
+        return Err("ainda sem IP (DHCP)");
+    }
+    let h = icmp_open().ok_or("sem placa de rede")?;
+    let mut pkt = vec![8u8, 0, 0, 0, 0x4E, 0x4D];
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(b"NemonOS ping 0123456789abcdef");
+    let start = ms();
+    let result = match icmp_send(h, &pkt, ip) {
+        Err(_) => Err("não foi possível enviar"),
+        Ok(_) => loop {
+            poll();
+            let mut buf = [0u8; 128];
+            if let Some((n, from)) = icmp_recv(h, &mut buf) {
+                if n >= 8 && buf[0] == 0 && from == ip && buf[6..8] == seq.to_be_bytes() {
+                    break Ok(ms() - start);
+                }
+            }
+            if ms() - start > 2000 {
+                break Err("tempo esgotado");
+            }
+            x86_64::instructions::interrupts::enable_and_hlt();
+        },
+    };
+    release(h);
+    result
 }
 
 /// Endereço IP desta máquina (depois do DHCP).

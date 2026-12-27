@@ -433,6 +433,7 @@ pub fn schedule() -> ! {
         super::drop_orphan_zombies();
         tick_all(ticks());
         crate::net::poll();
+        crate::audio::poll();
         if let Some((pi, ti)) = pick_next() {
             switch_to(pi, ti);
         }
@@ -504,6 +505,7 @@ pub fn on_timer_user(frame: &mut TrapFrame) {
     let now = ticks();
     tick_all(now);
     crate::net::poll();
+    crate::audio::poll();
     preempt(frame, now);
     // Sinal para a thread que está (ou acabou de entrar) na CPU. Se ela acabou de
     // entrar parada numa espera "reinício", a syscall roda antes (veja switch_to).

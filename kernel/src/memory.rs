@@ -80,6 +80,38 @@ pub fn alloc_frame() -> Option<u64> {
     Some(frame)
 }
 
+/// Reserva `size` bytes físicos contíguos, alinhados e abaixo de 4 GiB (muitas placas só
+/// endereçam 32 bits). Para o DMA dos drivers; não é devolvido. Conteúdo não zerado.
+pub fn alloc_contiguous(size: u64, align: u64) -> Option<u64> {
+    const LIMIT: u64 = 0x1_0000_0000;
+    let align = align.max(PAGE);
+    let size = (size.max(1) + PAGE - 1) & !(PAGE - 1);
+    let mut g = FRAMES.lock();
+    let fa = g.as_mut()?;
+    for i in fa.idx..fa.regions.len() {
+        let (region_start, end) = fa.regions[i];
+        let start = if i == fa.idx { fa.next } else { region_start };
+        let a = (start + align - 1) & !(align - 1);
+        if a + size > end.min(LIMIT) {
+            continue;
+        }
+        // o pedaço pulado pelo alinhamento continua disponível
+        let mut f = start;
+        while f < a {
+            fa.free.push(f);
+            f += PAGE;
+        }
+        if i == fa.idx {
+            fa.next = a + size;
+        } else {
+            fa.regions[i].0 = a + size;
+        }
+        fa.in_use += size;
+        return Some(a);
+    }
+    None
+}
+
 pub fn free_frame(f: u64) {
     let mut g = FRAMES.lock();
     if let Some(fa) = g.as_mut() {

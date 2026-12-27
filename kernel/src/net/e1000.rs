@@ -1,24 +1,16 @@
-//! Driver da placa de rede Intel e1000 (82540EM), a placa padrão do QEMU e do VirtualBox.
-//!
-//! A placa lê e escreve pacotes direto na memória (DMA) por dois anéis de descritores:
-//! um de recepção (RX) e um de envio (TX). O kernel só olha os descritores (sem
-//! interrupções): `receive` vê se chegou pacote, `transmit` põe um pacote na fila.
+//! Intel 8254x/8257x "e1000" (QEMU `-device e1000` e `-device e1000e`, e muitas placas reais).
+//! Usa descritores "legacy", que todas essas placas aceitam. Sem interrupções: o kernel
+//! consulta os anéis a cada volta do laço principal.
 
-use crate::memory;
-use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, compiler_fence};
-use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::time::Instant;
-use x86_64::instructions::port::Port;
-
-const N_RX: usize = 64;
-const N_TX: usize = 64;
-const BUF: usize = 2048;
+use super::NetDriver;
+use crate::mem::{self, Dma, Mmio};
+use crate::pci::Device;
+use alloc::boxed::Box;
 
 const CTRL: u32 = 0x0000;
 const STATUS: u32 = 0x0008;
 const EERD: u32 = 0x0014;
+const ICR: u32 = 0x00C0;
 const IMC: u32 = 0x00D8;
 const RCTL: u32 = 0x0100;
 const TCTL: u32 = 0x0400;
@@ -37,277 +29,255 @@ const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
 
-// ---- PCI ---------------------------------------------------------------------------
+const N_RX: usize = 64;
+const N_TX: usize = 64;
+const BUF: usize = 2048;
 
-fn pci_read(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
-    let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
-    unsafe {
-        Port::<u32>::new(0xCF8).write(addr);
-        Port::<u32>::new(0xCFC).read()
-    }
+/// IDs conhecidos (Intel). Os "PCH" (I217/I218/I219) são marcados como experimentais.
+const IDS: &[(u16, &str, bool)] = &[
+    (0x100E, "Intel 82540EM (e1000)", false),
+    (0x100F, "Intel 82545EM", false),
+    (0x1004, "Intel 82543GC", false),
+    (0x100C, "Intel 82544GC", false),
+    (0x1010, "Intel 82546EB", false),
+    (0x1011, "Intel 82545EM", false),
+    (0x1015, "Intel 82540EM (LOM)", false),
+    (0x1016, "Intel 82540EP", false),
+    (0x1017, "Intel 82540EP", false),
+    (0x101E, "Intel 82540EP", false),
+    (0x1026, "Intel 82545GM", false),
+    (0x1076, "Intel 82541GI", false),
+    (0x1079, "Intel 82546GB", false),
+    (0x107C, "Intel 82541PI", false),
+    (0x105E, "Intel 82571EB", false),
+    (0x107D, "Intel 82572EI", false),
+    (0x108B, "Intel 82573V", false),
+    (0x108C, "Intel 82573E", false),
+    (0x109A, "Intel 82573L", false),
+    (0x10B9, "Intel 82572EI", false),
+    (0x10D3, "Intel 82574L (e1000e)", false),
+    (0x10F6, "Intel 82574L", false),
+    (0x150C, "Intel 82583V", false),
+    (0x10EA, "Intel 82577LM", true),
+    (0x10EB, "Intel 82577LC", true),
+    (0x10EF, "Intel 82578DM", true),
+    (0x10F0, "Intel 82578DC", true),
+    (0x1502, "Intel 82579LM", true),
+    (0x1503, "Intel 82579V", true),
+    (0x153A, "Intel I217-LM", true),
+    (0x153B, "Intel I217-V", true),
+    (0x155A, "Intel I218-LM", true),
+    (0x1559, "Intel I218-V", true),
+    (0x15A0, "Intel I218-LM", true),
+    (0x15A1, "Intel I218-V", true),
+    (0x15A2, "Intel I218-LM", true),
+    (0x15A3, "Intel I218-V", true),
+    (0x156F, "Intel I219-LM", true),
+    (0x1570, "Intel I219-V", true),
+    (0x15B7, "Intel I219-LM", true),
+    (0x15B8, "Intel I219-V", true),
+    (0x15BB, "Intel I219-LM", true),
+    (0x15BC, "Intel I219-V", true),
+    (0x15BD, "Intel I219-LM", true),
+    (0x15BE, "Intel I219-V", true),
+    (0x15D7, "Intel I219-LM", true),
+    (0x15D8, "Intel I219-V", true),
+    (0x15E3, "Intel I219-LM", true),
+    (0x15D6, "Intel I219-V", true),
+    (0x0D4C, "Intel I219-LM", true),
+    (0x0D4D, "Intel I219-V", true),
+    (0x0D4E, "Intel I219-LM", true),
+    (0x0D4F, "Intel I219-V", true),
+    (0x15FA, "Intel I219-V", true),
+    (0x15F9, "Intel I219-LM", true),
+    (0x1A1E, "Intel I219-LM", true),
+    (0x1A1F, "Intel I219-V", true),
+];
+
+pub struct E1000 {
+    regs: Mmio,
+    name: &'static str,
+    mac: [u8; 6],
+    rx_ring: Dma,
+    tx_ring: Dma,
+    rx_bufs: Dma,
+    tx_bufs: Dma,
+    rx_cur: usize,
+    tx_cur: usize,
 }
 
-fn pci_write(bus: u8, dev: u8, func: u8, off: u8, v: u32) {
-    let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
-    unsafe {
-        Port::<u32>::new(0xCF8).write(addr);
-        Port::<u32>::new(0xCFC).write(v);
+pub fn probe(dev: &Device) -> Result<Option<Box<dyn NetDriver>>, &'static str> {
+    if dev.vendor != 0x8086 {
+        return Ok(None);
     }
+    let Some(&(_, name, experimental)) = IDS.iter().find(|(id, _, _)| *id == dev.device) else {
+        return Ok(None);
+    };
+    if experimental {
+        crate::serial_println!("[e1000] {}: suporte experimental", name);
+    }
+    let (bar, size) = dev.bar_mem(0).ok_or("BAR0 de memória ausente")?;
+    dev.enable(false, true, true);
+    let base = mem::map_mmio(bar, size.clamp(0x2_0000, 0x10_0000)).ok_or("não foi possível mapear os registradores")?;
+    let regs = Mmio(base);
+    if regs.r32(STATUS) == 0xFFFF_FFFF {
+        return Err("placa não responde (registradores 0xFFFFFFFF)");
+    }
+
+    // reset da placa
+    regs.w32(IMC, 0xFFFF_FFFF);
+    regs.w32(RCTL, 0);
+    regs.w32(TCTL, 0);
+    mem::sleep_ms(10);
+    regs.w32(CTRL, regs.r32(CTRL) | (1 << 26));
+    mem::sleep_ms(5);
+    if !mem::wait_until(200, || regs.r32(CTRL) & (1 << 26) == 0) {
+        return Err("reset não terminou");
+    }
+    mem::sleep_ms(10);
+    regs.w32(IMC, 0xFFFF_FFFF);
+    let _ = regs.r32(ICR);
+
+    // link: Set Link Up + autodetecção de velocidade; tira reset do PHY e VLAN
+    let ctrl = regs.r32(CTRL);
+    regs.w32(CTRL, (ctrl | (1 << 6) | (1 << 5)) & !((1 << 3) | (1 << 31) | (1 << 7) | (1 << 30)));
+
+    let mac = read_mac(&regs).ok_or("endereço MAC inválido")?;
+    regs.w32(RAL0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]));
+    regs.w32(RAH0, u16::from_le_bytes([mac[4], mac[5]]) as u32 | (1 << 31));
+    for i in 0..128 {
+        regs.w32(MTA + i * 4, 0);
+    }
+
+    let rx_ring = mem::dma_alloc(N_RX * 16, 4096).ok_or("sem memória para DMA")?;
+    let tx_ring = mem::dma_alloc(N_TX * 16, 4096).ok_or("sem memória para DMA")?;
+    let rx_bufs = mem::dma_alloc(N_RX * BUF, 4096).ok_or("sem memória para DMA")?;
+    let tx_bufs = mem::dma_alloc(N_TX * BUF, 4096).ok_or("sem memória para DMA")?;
+
+    for i in 0..N_RX {
+        rx_ring.write::<u64>(i * 16, rx_bufs.phys + (i * BUF) as u64);
+    }
+    for i in 0..N_TX {
+        tx_ring.write::<u64>(i * 16, tx_bufs.phys + (i * BUF) as u64);
+        tx_ring.write::<u8>(i * 16 + 12, 1); // DD: livre
+    }
+
+    regs.w32(RDBAL, rx_ring.phys as u32);
+    regs.w32(RDBAH, (rx_ring.phys >> 32) as u32);
+    regs.w32(RDLEN, (N_RX * 16) as u32);
+    regs.w32(RDH, 0);
+    regs.w32(RDT, (N_RX - 1) as u32);
+    // EN | BAM (broadcast) | SECRC (tira o CRC) | buffers de 2048
+    regs.w32(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
+
+    regs.w32(TDBAL, tx_ring.phys as u32);
+    regs.w32(TDBAH, (tx_ring.phys >> 32) as u32);
+    regs.w32(TDLEN, (N_TX * 16) as u32);
+    regs.w32(TDH, 0);
+    regs.w32(TDT, 0);
+    regs.w32(TIPG, 0x0060_200A);
+    // EN | PSP | CT=0x0F | COLD=0x40 (full duplex)
+    regs.w32(TCTL, (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12));
+
+    Ok(Some(Box::new(E1000 { regs, name, mac, rx_ring, tx_ring, rx_bufs, tx_bufs, rx_cur: 0, tx_cur: 0 })))
 }
 
-/// Procura uma e1000 nos barramentos PCI. Devolve (endereço físico dos registradores, id).
-fn find() -> Option<(u64, u16)> {
-    // 82540EM (QEMU), 82545EM, 82574L e 82543GC usam o mesmo conjunto básico de registradores
-    const IDS: [u16; 5] = [0x100E, 0x100F, 0x10D3, 0x1004, 0x1015];
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            let id = pci_read(bus, dev, 0, 0);
-            if id & 0xFFFF == 0xFFFF {
-                continue;
+fn valid_mac(m: &[u8; 6]) -> bool {
+    m.iter().any(|&b| b != 0) && m.iter().any(|&b| b != 0xFF) && m[0] & 1 == 0
+}
+
+fn read_mac(regs: &Mmio) -> Option<[u8; 6]> {
+    // 1) o firmware/BIOS normalmente já deixou o MAC no registrador RAL/RAH
+    let lo = regs.r32(RAL0).to_le_bytes();
+    let hi = regs.r32(RAH0).to_le_bytes();
+    let m = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]];
+    if valid_mac(&m) {
+        return Some(m);
+    }
+    // 2) EEPROM: dois formatos de EERD (8254x usa bit 4 = pronto; 8257x usa bit 1)
+    for &(shift, done) in &[(8u32, 1u32 << 4), (2u32, 1u32 << 1)] {
+        let mut m = [0u8; 6];
+        let mut ok = true;
+        for w in 0..3u32 {
+            regs.w32(EERD, 1 | (w << shift));
+            let mut val = 0;
+            if !mem::wait_until(10, || {
+                val = regs.r32(EERD);
+                val & done != 0
+            }) {
+                ok = false;
+                break;
             }
-            if id & 0xFFFF == 0x8086 && IDS.contains(&((id >> 16) as u16)) {
-                let bar0 = pci_read(bus, dev, 0, 0x10);
-                if bar0 & 1 != 0 {
-                    continue; // BAR de porta de I/O: não suportado
-                }
-                let mut base = (bar0 & !0xF) as u64;
-                if (bar0 >> 1) & 3 == 2 {
-                    base |= (pci_read(bus, dev, 0, 0x14) as u64) << 32; // BAR de 64 bits
-                }
-                // liga o acesso à memória e o bus mastering (DMA)
-                let cmd = pci_read(bus, dev, 0, 0x04);
-                pci_write(bus, dev, 0, 0x04, cmd | 0x6);
-                return Some((base, (id >> 16) as u16));
-            }
+            let word = (val >> 16) as u16;
+            m[w as usize * 2] = word as u8;
+            m[w as usize * 2 + 1] = (word >> 8) as u8;
+        }
+        if ok && valid_mac(&m) {
+            return Some(m);
         }
     }
     None
 }
 
-// ---- Placa ---------------------------------------------------------------------------
-
-pub struct E1000 {
-    regs: u64,
-    rx_ring: u64,
-    tx_ring: u64,
-    rx_bufs: Vec<u64>,
-    tx_bufs: Vec<u64>,
-    rx_cur: usize,
-    tx_cur: usize,
-    pub mac: [u8; 6],
-    pub model: u16,
-    pub rx_packets: u64,
-    pub tx_packets: u64,
-}
-
-impl E1000 {
-    fn r(&self, reg: u32) -> u32 {
-        unsafe { read_volatile((self.regs + reg as u64) as *const u32) }
+impl NetDriver for E1000 {
+    fn name(&self) -> &'static str {
+        self.name
     }
-    fn w(&self, reg: u32, v: u32) {
-        unsafe { write_volatile((self.regs + reg as u64) as *mut u32, v) }
+    fn mac(&self) -> [u8; 6] {
+        self.mac
     }
-
-    fn desc(&self, ring: u64, i: usize) -> *mut u8 {
-        memory::phys_to_virt(ring + (i * 16) as u64)
+    fn link_up(&self) -> bool {
+        self.regs.r32(STATUS) & 0x2 != 0
     }
-
-    pub fn init() -> Option<Self> {
-        let (phys, model) = find()?;
-        // Os registradores ficam numa faixa de memória física (MMIO), acessível pelo
-        // mapeamento de toda a memória física que o bootloader montou.
-        let regs = memory::phys_to_virt(phys) as u64;
-        let mut d = E1000 {
-            regs,
-            rx_ring: 0,
-            tx_ring: 0,
-            rx_bufs: Vec::new(),
-            tx_bufs: Vec::new(),
-            rx_cur: 0,
-            tx_cur: 0,
-            mac: [0; 6],
-            model,
-            rx_packets: 0,
-            tx_packets: 0,
-        };
-        // reset
-        d.w(IMC, 0xFFFF_FFFF);
-        d.w(CTRL, d.r(CTRL) | (1 << 26));
-        for _ in 0..100_000 {
-            if d.r(CTRL) & (1 << 26) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        d.w(IMC, 0xFFFF_FFFF); // sem interrupções: o kernel consulta os anéis
-        // link ligado (SLU) com velocidade automática (ASDE)
-        d.w(CTRL, (d.r(CTRL) | (1 << 6) | (1 << 5)) & !(1 << 3) & !(1 << 31));
-        // endereço MAC: o QEMU já deixa em RAL/RAH; senão lê da EEPROM
-        let (ral, rah) = (d.r(RAL0), d.r(RAH0));
-        if ral != 0 {
-            d.mac = [ral as u8, (ral >> 8) as u8, (ral >> 16) as u8, (ral >> 24) as u8, rah as u8, (rah >> 8) as u8];
-        } else {
-            for i in 0..3u32 {
-                d.w(EERD, (i << 8) | 1);
-                let mut v = 0;
-                for _ in 0..100_000 {
-                    v = d.r(EERD);
-                    if v & (1 << 4) != 0 {
-                        break;
-                    }
-                }
-                let word = (v >> 16) as u16;
-                d.mac[i as usize * 2] = word as u8;
-                d.mac[i as usize * 2 + 1] = (word >> 8) as u8;
-            }
-            let m = d.mac;
-            d.w(RAL0, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
-            d.w(RAH0, u16::from_le_bytes([m[4], m[5]]) as u32 | (1 << 31));
-        }
-        for i in 0..128 {
-            d.w(MTA + i * 4, 0);
-        }
-
-        // anel de recepção
-        d.rx_ring = memory::alloc_frame()?;
-        for i in 0..N_RX {
-            let b = memory::alloc_frame()?;
-            d.rx_bufs.push(b);
-            let p = d.desc(d.rx_ring, i);
-            unsafe {
-                write_volatile(p as *mut u64, b);
-                write_volatile(p.add(12), 0); // status
-            }
-        }
-        d.w(RDBAL, d.rx_ring as u32);
-        d.w(RDBAH, (d.rx_ring >> 32) as u32);
-        d.w(RDLEN, (N_RX * 16) as u32);
-        d.w(RDH, 0);
-        d.w(RDT, (N_RX - 1) as u32);
-        // EN | BAM (broadcast) | buffer de 2048 | SECRC (tira o CRC)
-        d.w(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
-
-        // anel de envio (todos os descritores começam "livres": DD ligado)
-        d.tx_ring = memory::alloc_frame()?;
-        for i in 0..N_TX {
-            let b = memory::alloc_frame()?;
-            d.tx_bufs.push(b);
-            let p = d.desc(d.tx_ring, i);
-            unsafe {
-                write_volatile(p as *mut u64, b);
-                write_volatile(p.add(12), 1);
-            }
-        }
-        d.w(TDBAL, d.tx_ring as u32);
-        d.w(TDBAH, (d.tx_ring >> 32) as u32);
-        d.w(TDLEN, (N_TX * 16) as u32);
-        d.w(TDH, 0);
-        d.w(TDT, 0);
-        // EN | PSP | CT=0x0F | COLD=0x40
-        d.w(TCTL, (1 << 1) | (1 << 3) | (0x0F << 4) | (0x40 << 12));
-        d.w(TIPG, 10 | (8 << 10) | (6 << 20));
-        Some(d)
+    fn tx_ready(&self) -> bool {
+        self.tx_ring.read::<u8>(self.tx_cur * 16 + 12) & 1 != 0
     }
-
-    pub fn link_up(&self) -> bool {
-        self.r(STATUS) & 2 != 0
+    fn burst(&self) -> usize {
+        N_TX / 2
     }
-
-    /// Tira um pacote do anel de recepção (cópia), se tiver chegado algum.
-    fn take_rx(&mut self) -> Option<Vec<u8>> {
-        let p = self.desc(self.rx_ring, self.rx_cur);
-        let status = unsafe { read_volatile(p.add(12)) };
+    fn send(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        if frame.len() > 1514 {
+            return Err("quadro grande demais");
+        }
+        let i = self.tx_cur;
+        let d = i * 16;
+        // espera o descritor ficar livre (DD)
+        let ring = self.tx_ring;
+        if !mem::wait_until(20, || ring.read::<u8>(d + 12) & 1 != 0) {
+            return Err("fila de envio cheia");
+        }
+        let buf = &mut self.tx_bufs.slice()[i * BUF..i * BUF + BUF];
+        buf[..frame.len()].copy_from_slice(frame);
+        let len = frame.len().max(60);
+        if len > frame.len() {
+            buf[frame.len()..len].fill(0);
+        }
+        ring.write::<u16>(d + 8, len as u16);
+        ring.write::<u8>(d + 10, 0);
+        ring.write::<u8>(d + 11, 0x01 | 0x02 | 0x08); // EOP | IFCS | RS
+        ring.write::<u8>(d + 12, 0);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.tx_cur = (i + 1) % N_TX;
+        self.regs.w32(TDT, self.tx_cur as u32);
+        Ok(())
+    }
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
+        let i = self.rx_cur;
+        let d = i * 16;
+        let status = self.rx_ring.read::<u8>(d + 12);
         if status & 1 == 0 {
             return None;
         }
-        compiler_fence(Ordering::SeqCst);
-        let len = unsafe { read_volatile(p.add(8) as *const u16) } as usize;
-        let errors = unsafe { read_volatile(p.add(13)) };
-        let data = if errors == 0 && len <= BUF {
-            let src = memory::phys_to_virt(self.rx_bufs[self.rx_cur]);
-            Some(unsafe { core::slice::from_raw_parts(src, len) }.to_vec())
-        } else {
-            None
-        };
-        // devolve o descritor para a placa
-        unsafe { write_volatile(p.add(12), 0) };
-        compiler_fence(Ordering::SeqCst);
-        self.w(RDT, self.rx_cur as u32);
-        self.rx_cur = (self.rx_cur + 1) % N_RX;
-        self.rx_packets += data.is_some() as u64;
-        data.or_else(|| self.take_rx())
-    }
-
-    fn tx_free(&self) -> bool {
-        let p = self.desc(self.tx_ring, self.tx_cur);
-        unsafe { read_volatile(p.add(12)) & 1 != 0 }
-    }
-
-    fn send(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) {
-        let len = len.min(BUF);
-        let buf = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(self.tx_bufs[self.tx_cur]), len) };
-        fill(buf);
-        let p = self.desc(self.tx_ring, self.tx_cur);
-        unsafe {
-            write_volatile(p.add(8) as *mut u16, len as u16);
-            write_volatile(p.add(10), 0); // cso
-            write_volatile(p.add(11), 0x01 | 0x02 | 0x08); // EOP | IFCS | RS
-            write_volatile(p.add(12), 0); // status
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let len = self.rx_ring.read::<u16>(d + 8) as usize;
+        let errors = self.rx_ring.read::<u8>(d + 13);
+        let ok = status & 0x02 != 0 && errors == 0 && len <= BUF && len <= out.len();
+        if ok {
+            out[..len].copy_from_slice(&self.rx_bufs.slice()[i * BUF..i * BUF + len]);
         }
-        compiler_fence(Ordering::SeqCst);
-        self.tx_cur = (self.tx_cur + 1) % N_TX;
-        self.w(TDT, self.tx_cur as u32);
-        self.tx_packets += 1;
+        self.rx_ring.write::<u8>(d + 12, 0);
+        self.regs.w32(RDT, i as u32);
+        self.rx_cur = (i + 1) % N_RX;
+        if ok { Some(len) } else { Some(0) }
     }
 }
-
-// ---- smoltcp -------------------------------------------------------------------------
-
-pub struct RxTok(Vec<u8>);
-pub struct TxTok<'a>(&'a mut E1000);
-
-impl phy::RxToken for RxTok {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-impl phy::TxToken for TxTok<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut out = None;
-        self.0.send(len, |b| out = Some(f(b)));
-        out.unwrap()
-    }
-}
-
-impl Device for E1000 {
-    type RxToken<'a> = RxTok;
-    type TxToken<'a> = TxTok<'a>;
-
-    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
-        if !self.tx_free() {
-            return None;
-        }
-        let data = self.take_rx()?;
-        Some((RxTok(data), TxTok(self)))
-    }
-
-    fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
-        if self.tx_free() { Some(TxTok(self)) } else { None }
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut c = DeviceCapabilities::default();
-        c.max_transmission_unit = 1514;
-        c.max_burst_size = Some(N_TX / 2);
-        c.medium = Medium::Ethernet;
-        c
-    }
-}
-
